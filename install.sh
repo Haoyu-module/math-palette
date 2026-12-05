@@ -4,7 +4,13 @@
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")" && pwd)"
-VAULT="${1:-D:/ObsidianKu}"
+VAULT="${1:-}"
+
+if [ -z "$VAULT" ]; then
+  echo "用法: bash install.sh /path/to/your/obsidian-vault" >&2
+  exit 1
+fi
+
 DST="${VAULT%/}/.obsidian/plugins/math-palette"
 
 if [ ! -d "${VAULT%/}/.obsidian" ]; then

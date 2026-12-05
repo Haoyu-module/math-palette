@@ -36,7 +36,7 @@ Math Palette keeps the LaTeX output (so your notes stay portable) and replaces t
 
 ### Manual
 
-1. Download `main.js`, `manifest.json` and `styles.css` from the [latest release](../../releases/latest).
+1. Download `main.js`, `manifest.json` and `styles.css` from the [latest release](https://github.com/Haoyu-module/math-palette/releases/latest).
 2. Put them in `<your-vault>/.obsidian/plugins/math-palette/`.
 3. Reload Obsidian → Settings → Community plugins → enable **Math Palette**.
 

@@ -36,7 +36,7 @@ Math Palette 保留 LaTeX 输出（笔记仍然可移植），把“写”这一
 
 ### 手动安装
 
-1. 从 [最新发布](../../releases/latest) 下载 `main.js`、`manifest.json`、`styles.css`；
+1. 从 [最新发布](https://github.com/Haoyu-module/math-palette/releases/latest) 下载 `main.js`、`manifest.json`、`styles.css`；
 2. 放进 `<你的库>/.obsidian/plugins/math-palette/`；
 3. 重载 Obsidian → 设置 → 第三方插件 → 启用 **Math Palette**。
 
