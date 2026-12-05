@@ -24,6 +24,9 @@ jobs:
             exit 1
           fi
 
+      - name: Extract release notes from CHANGELOG.md
+        run: node .github/scripts/release-notes.js "${GITHUB_REF#refs/tags/}"
+
       - name: Build bundle
         run: |
           mkdir -p dist
@@ -31,11 +34,18 @@ jobs:
           cd dist
           zip -r ../math-palette.zip .
 
+      - name: Check bundle contents
+        run: |
+          test -f math-palette.zip
+          test -f release-notes.md
+          echo "notes preview:"
+          head -n 8 release-notes.md
+
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
           name: ${{ github.ref_name }}
-          generate_release_notes: true
+          body_path: release-notes.md
           files: |
             math-palette.zip
             main.js

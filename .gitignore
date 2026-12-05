@@ -2,6 +2,7 @@
 node_modules/
 dist/
 *.zip
+release-notes.md
 
 # 系统与编辑器
 .DS_Store

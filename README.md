@@ -85,6 +85,16 @@ Copy a formula from Wikipedia, arXiv, or any LaTeX source and paste it into the 
 
 ![Dark theme](docs/preview-dark.png)
 
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md). Release notes are extracted from it on every tag.
+
+| Version | Highlights |
+| --- | --- |
+| **1.2.0** | Script input fixes, live render preview |
+| 1.1.0 | Visual structure editor, top/bottom layout |
+| 1.0.0 | First release |
+
 ## How it works
 
 - **A small formula AST.** `main.js` parses LaTeX into a tree of rows and nodes, renders that tree as nested editable boxes, and serialises it back to LaTeX on insert. LaTeX is only the wire format.
