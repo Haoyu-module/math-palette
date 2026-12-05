@@ -1,0 +1,4 @@
+# 统一换行符，避免 Windows 下脚本出现 CRLF
+* text=auto eol=lf
+*.sh text eol=lf
+*.png binary
