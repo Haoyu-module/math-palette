@@ -1,9 +1,9 @@
 {
   "id": "math-palette",
   "name": "Math Palette",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "minAppVersion": "1.5.0",
-  "description": "可视化 LaTeX 公式编辑器：符号与模板面板、实时预览、Tab 空位跳转、光标处公式一键回改，支持粘贴网页 LaTeX 自动清洗。",
+  "description": "可视化 LaTeX 公式编辑器：分式、根式、积分限、矩阵以可点击方框呈现，点击方框即可就地输入，无需手写源码。",
   "author": "BT",
   "authorUrl": "",
   "isDesktopOnly": false

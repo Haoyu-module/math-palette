@@ -2,15 +2,14 @@
 
 /* ==========================================================================
  * Math Palette —— Obsidian 插件
- * A visual LaTeX equation editor for Obsidian, inspired by the workflow of
- * classic desktop equation editors.
+ * A visual LaTeX equation editor for Obsidian.
  *
  * 设计要点：
- *  1. 全部输出为标准 LaTeX，可直接被 Obsidian 内置 MathJax 渲染；
- *  2. 左侧符号/模板面板 + 右侧实时预览，点选即所得；
- *  3. 模板带空位（{}），Tab / Shift+Tab 在空位间跳转，类似桌面公式编辑器的占位框；
- *  4. 支持粘贴网页 LaTeX 自动清洗（$…$、\begin{equation}、\label 等）；
- *  5. 光标位于公式内时显示浮动 ∑ 按钮，一键回改。
+ *  1. 编辑区是“结构可视化”的：分式、根式、积分上下限、矩阵都是真实方框，
+ *     点击任意空位即可就地输入，不再直接面对 LaTeX 源码；
+ *  2. 内部维护一棵公式语法树（AST），LaTeX 只作为输入/输出格式；
+ *  3. 仍然输出标准 LaTeX，可直接被 Obsidian 内置 MathJax 渲染；
+ *  4. 源码模式作为兜底，可随时切回手写 LaTeX。
  * ========================================================================== */
 
 function loadObsidian() {
@@ -57,7 +56,7 @@ function putIcon(el, name) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Math rendering                                                             */
+/* Math rendering (palette thumbnails)                                        */
 /* -------------------------------------------------------------------------- */
 
 let _flushTimer = 0;
@@ -75,35 +74,9 @@ function flushMathStyles() {
   }, 60);
 }
 
-/** 取光标在视口中的位置，用于浮动按钮定位 */
-function caretRect(editor, offset) {
-  try {
-    const cm = editor.cm;
-    if (cm && typeof cm.coordsAtPos === 'function') {
-      const r = cm.coordsAtPos(offset);
-      if (r) return r;
-    }
-  } catch (e) { /* ignore */ }
-
-  try {
-    const sel = window.getSelection();
-    if (sel && sel.rangeCount > 0) {
-      const range = sel.getRangeAt(0).cloneRange();
-      range.collapse(false);
-      const rects = range.getClientRects();
-      if (rects && rects.length) return rects[rects.length - 1];
-      const r = range.getBoundingClientRect();
-      if (r && (r.width || r.height || r.top)) return r;
-    }
-  } catch (e) { /* ignore */ }
-
-  return null;
-}
-
 /**
  * 把 LaTeX 渲染进指定容器。优先使用 Obsidian 官方 renderMath，
  * 回退到 window.MathJax（tex2svg / tex2chtml）。
- * @returns {{ok: boolean, error: string}}
  */
 function renderMath(el, latex, display) {
   clear(el);
@@ -142,7 +115,7 @@ function renderMath(el, latex, display) {
     res.error = merr.getAttribute('data-mjx-error') || merr.textContent || '公式语法有误';
   }
   if (el.firstChild) flushMathStyles();
-  if (!el.firstChild && res.ok) el.appendChild(h('span', 'mt-render-empty', ' '));
+  if (!el.firstChild && res.ok) el.appendChild(h('span', 'mp-render-empty', ' '));
   return res;
 }
 
@@ -173,6 +146,716 @@ function fitPreview(box) {
 }
 
 /* -------------------------------------------------------------------------- */
+/* 公式语法树                                                                 */
+/* -------------------------------------------------------------------------- */
+
+const MARK = '\u0001';
+let _nodeId = 1;
+
+function newRow() {
+  return { t: 'row', id: _nodeId++, items: [] };
+}
+
+function newTxt(text) {
+  return { t: 'txt', id: _nodeId++, text: text || '' };
+}
+
+function rowHasContent(row) {
+  for (let i = 0; i < row.items.length; i++) {
+    const it = row.items[i];
+    if (it.t === 'txt') {
+      if (it.text.replace(/\s/g, '')) return true;
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 保证每行至少有一个可编辑文本节点，便于点击定位 */
+function normalizeRows(row) {
+  if (!row || row.t !== 'row') return;
+  if (!row.items.length) {
+    row.items.push(newTxt(''));
+    return;
+  }
+  for (let i = 0; i < row.items.length; i++) {
+    const it = row.items[i];
+    if (it.t === 'row') { normalizeRows(it); continue; }
+    if (it.num) normalizeRows(it.num);
+    if (it.den) normalizeRows(it.den);
+    if (it.body) normalizeRows(it.body);
+    if (it.index) normalizeRows(it.index);
+    if (it.sup) normalizeRows(it.sup);
+    if (it.sub) normalizeRows(it.sub);
+    if (it.base) normalizeRows(it.base);
+    if (it.n) normalizeRows(it.n);
+    if (it.k) normalizeRows(it.k);
+    if (it.rows) {
+      for (let r = 0; r < it.rows.length; r++) {
+        for (let c = 0; c < it.rows[r].length; c++) normalizeRows(it.rows[r][c]);
+      }
+    }
+  }
+}
+
+/** 去掉模板标记符，返回标记所在的 row（用于插入后定位光标） */
+function stripMark(node) {
+  if (!node) return null;
+  let found = null;
+
+  if (node.t === 'row') {
+    for (let i = 0; i < node.items.length; i++) {
+      const it = node.items[i];
+      if (it.t === 'txt' && typeof it.text === 'string' && it.text.indexOf(MARK) >= 0) {
+        it.text = it.text.replace(MARK, '');
+        if (!found) found = node;
+        continue;
+      }
+      const deeper = stripMark(it);
+      if (deeper && !found) found = deeper;
+    }
+    return found;
+  }
+
+  const kids = childRows(node);
+  for (let k = 0; k < kids.length; k++) {
+    const deeper = stripMark(kids[k]);
+    if (deeper && !found) found = deeper;
+  }
+  return found;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Unicode 与 LaTeX 的互转表                                                  */
+/* -------------------------------------------------------------------------- */
+
+let GLYPH_TO_TEX = null;
+let TEX_TO_GLYPH = null;
+
+function buildMaps() {
+  if (GLYPH_TO_TEX) return;
+  GLYPH_TO_TEX = new Map();
+  TEX_TO_GLYPH = new Map();
+
+  PALETTES.forEach(function (p) {
+    p.items.forEach(function (it) {
+      if (!it.g || !it.t) return;
+      const chars = Array.from(it.g);
+      if (chars.length !== 1) return;
+      if (!GLYPH_TO_TEX.has(it.g)) GLYPH_TO_TEX.set(it.g, it.t);
+      if (it.t.charAt(0) === '\\' && it.t.indexOf('{') < 0 && !TEX_TO_GLYPH.has(it.t)) {
+        TEX_TO_GLYPH.set(it.t, it.g);
+      }
+    });
+  });
+
+  const extra = [
+    ['\u2009', '\\,'],
+    ['\u2005', '\\;'],
+    ['\u2003', '\\quad'],
+    ['\u00a0', '\\ '],
+    ['\u2212', '-'],
+    ['\u2013', '-'],
+    ['\u2014', '\\text{—}']
+  ];
+  extra.forEach(function (pair) {
+    if (!GLYPH_TO_TEX.has(pair[0])) GLYPH_TO_TEX.set(pair[0], pair[1]);
+  });
+
+  const styled = styledMap();
+  Object.keys(styled).forEach(function (k) {
+    const cmd = k === 'bb' ? '\\mathbb' : (k === 'cal' ? '\\mathcal' : '\\mathfrak');
+    Object.keys(styled[k]).forEach(function (letter) {
+      const ch = styled[k][letter];
+      if (!GLYPH_TO_TEX.has(ch)) GLYPH_TO_TEX.set(ch, cmd + '{' + letter + '}');
+    });
+  });
+}
+
+const NARY_OPS = {
+  sum: 1, prod: 1, coprod: 1, int: 1, iint: 1, iiint: 1, oint: 1,
+  bigcup: 1, bigcap: 1, lim: 1, liminf: 1, limsup: 1,
+  max: 1, min: 1, sup: 1, inf: 1, det: 1, gcd: 1, Pr: 1
+};
+
+const NARY_BELOW = { sum: 1, prod: 1, coprod: 1, bigcup: 1, bigcap: 1, lim: 1, liminf: 1, limsup: 1, max: 1, min: 1, sup: 1, inf: 1, det: 1, gcd: 1 };
+
+const ACCENTS = {
+  vec: '→', hat: '^', bar: '‾', tilde: '~', dot: '˙', ddot: '¨',
+  overline: '‾', underline: '_', widehat: '^', widetilde: '~',
+  overrightarrow: '→', overleftarrow: '←'
+};
+
+const STYLE_CMDS = {
+  mathrm: 'rm', mathbf: 'bf', mathit: 'it', mathcal: 'cal',
+  mathbb: 'bb', mathfrak: 'frak', mathsf: 'sf', mathtt: 'tt',
+  boldsymbol: 'bf', textbf: 'bf', textit: 'it'
+};
+
+const STYLED_ROWS = {
+  bb: '𝔸𝔹ℂ𝔻𝔼𝔽𝔾ℍ𝕀𝕁𝕂𝕃𝕄ℕ𝕆ℙℚℝ𝕊𝕋𝕌𝕍𝕎𝕏𝕐ℤ𝕒𝕓𝕔𝕕𝕖𝕗𝕘𝕙𝕚𝕛𝕜𝕝𝕞𝕟𝕠𝕡𝕢𝕣𝕤𝕥𝕦𝕧𝕨𝕩𝕪𝕫',
+  cal: '𝓐𝓑𝓒𝓓𝓔𝓕𝓖𝓗𝓘𝓙𝓚𝓛𝓜𝓝𝓞𝓟𝓠𝓡𝓢𝓣𝓤𝓥𝓦𝓧𝓨𝓩𝓪𝓫𝓬𝓭𝓮𝓯𝓰𝓱𝓲𝓳𝓴𝓵𝓶𝓷𝓸𝓹𝓺𝓻𝓼𝓽𝓾𝓿𝔀𝔁𝔂𝔃',
+  frak: '𝕬𝕭𝕮𝕯𝕰𝕱𝕲𝕳𝕴𝕵𝕶𝕷𝕸𝕹𝕺𝕻𝕼𝕽𝕾𝕿𝖀𝖁𝖂𝖃𝖄𝖅𝖆𝖇𝖈𝖉𝖊𝖋𝖌𝖍𝖎𝖏𝖐𝖑𝖒𝖓𝖔𝖕𝖖𝖗𝖘𝖙𝖚𝖛𝖜𝖝𝖞𝖟'
+};
+
+let _styledMap = null;
+function styledMap() {
+  if (_styledMap) return _styledMap;
+  const caps = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  const smalls = 'abcdefghijklmnopqrstuvwxyz';
+  const map = { bb: {}, cal: {}, frak: {} };
+  Object.keys(STYLED_ROWS).forEach(function (k) {
+    const chars = Array.from(STYLED_ROWS[k]);
+    chars.forEach(function (ch, idx) {
+      if (idx < 26) map[k][caps.charAt(idx)] = ch;
+      else map[k][smalls.charAt(idx - 26)] = ch;
+    });
+  });
+  _styledMap = map;
+  return map;
+}
+
+/** 若一行只含字母，返回该字符串，便于把 \mathbb{R} 折叠成 ℝ */
+function singleLetters(row) {
+  if (!row || row.items.length !== 1) return null;
+  const it = row.items[0];
+  if (it.t !== 'txt') return null;
+  return /^[A-Za-z]+$/.test(it.text) ? it.text : null;
+}
+
+const CMD_ALIASES = {
+  ge: 'geq', le: 'leq', ne: 'neq',
+  to: 'rightarrow', gets: 'leftarrow',
+  implies: 'Longrightarrow', iff: 'Longleftrightarrow',
+  ldots: 'cdots', dots: 'cdots',
+  vert: 'mid'
+};
+
+const OPNAMES = {
+  sin: 1, cos: 1, tan: 1, cot: 1, sec: 1, csc: 1,
+  arcsin: 1, arccos: 1, arctan: 1,
+  sinh: 1, cosh: 1, tanh: 1, coth: 1,
+  log: 1, ln: 1, lg: 1, exp: 1, arg: 1, deg: 1, dim: 1, ker: 1, hom: 1
+};
+
+const SPACE_CMDS = {
+  ',': '\u2009',
+  ';': '\u2005',
+  ':': '\u2005',
+  '!': '',
+  ' ': '\u00a0',
+  quad: '\u2003',
+  qquad: '\u2003\u2003'
+};
+
+/* -------------------------------------------------------------------------- */
+/* LaTeX -> AST                                                               */
+/* -------------------------------------------------------------------------- */
+
+function parseLatex(src) {
+  const s = String(src === undefined || src === null ? '' : src);
+  let i = 0;
+  let markerRow = null;
+
+  function newLocalRow() { return { t: 'row', id: _nodeId++, items: [] }; }
+  function newLocalTxt(text) { return { t: 'txt', id: _nodeId++, text: text || '' }; }
+
+  function skipSpace() {
+    while (i < s.length && /\s/.test(s.charAt(i))) i++;
+  }
+
+  function at(str) { return s.startsWith(str, i); }
+
+  function readCmdName() {
+    i++;
+    if (i >= s.length) return '';
+    if (/[a-zA-Z]/.test(s.charAt(i))) {
+      let j = i;
+      while (j < s.length && /[a-zA-Z]/.test(s.charAt(j))) j++;
+      const name = s.slice(i, j);
+      i = j;
+      return name;
+    }
+    const c = s.charAt(i);
+    i++;
+    return c;
+  }
+
+  function readGroupRaw() {
+    skipSpace();
+    if (i >= s.length) return '';
+    if (s.charAt(i) !== '{') {
+      const c = s.charAt(i);
+      i++;
+      return c;
+    }
+    i++;
+    let depth = 1;
+    let out = '';
+    while (i < s.length) {
+      const c = s.charAt(i);
+      if (c === '\\') {
+        out += s.slice(i, i + 2);
+        i += 2;
+        continue;
+      }
+      if (c === '{') { depth++; out += c; i++; continue; }
+      if (c === '}') {
+        depth--;
+        i++;
+        if (!depth) break;
+        out += c;
+        continue;
+      }
+      out += c;
+      i++;
+    }
+    return out;
+  }
+
+  function readDelim() {
+    skipSpace();
+    if (i >= s.length) return '';
+    if (s.charAt(i) === '\\') {
+      const n = readCmdName();
+      if (n === '{') return '{';
+      if (n === '}') return '}';
+      if (n === '|') return '‖';
+      if (n === 'lvert' || n === 'rvert') return '|';
+      if (n === 'lVert' || n === 'rVert') return '‖';
+      if (n === 'langle') return '⟨';
+      if (n === 'rangle') return '⟩';
+      if (n === '[') return '[';
+      if (n === ']') return ']';
+      return '';
+    }
+    const c = s.charAt(i);
+    i++;
+    return c === '.' ? '' : c;
+  }
+
+  function addAtom(row, atom) {
+    if (!atom) return;
+    let sup = null;
+    let sub = null;
+
+    for (;;) {
+      const save = i;
+      skipSpace();
+      if (s.charAt(i) === '^') { i++; sup = parseArg(); continue; }
+      if (s.charAt(i) === '_') { i++; sub = parseArg(); continue; }
+      i = save;
+      break;
+    }
+
+    if (atom.t === 'nary') {
+      if (sup) atom.sup = sup;
+      if (sub) atom.sub = sub;
+      row.items.push(atom);
+      return;
+    }
+
+    if (sup || sub) {
+      let base = atom;
+      if (base.t === 'txt' && Array.from(base.text).length > 1) {
+        const chars = Array.from(base.text);
+        const head = chars.slice(0, chars.length - 1).join('');
+        const tail = chars[chars.length - 1];
+        const prev = row.items[row.items.length - 1];
+        if (prev && prev.t === 'txt') prev.text += head;
+        else row.items.push(newLocalTxt(head));
+        base = newLocalTxt(tail);
+      }
+      row.items.push({ t: 'script', id: _nodeId++, base: base, sup: sup, sub: sub });
+      return;
+    }
+
+    const last = row.items[row.items.length - 1];
+    if (atom.t === 'txt' && last && last.t === 'txt') {
+      last.text += atom.text;
+      return;
+    }
+    row.items.push(atom);
+  }
+
+  function parseArg() {
+    skipSpace();
+    const row = newLocalRow();
+    if (i >= s.length) return row;
+    if (s.charAt(i) === '{') {
+      i++;
+      const body = parseRow(function () { return s.charAt(i) === '}'; });
+      if (s.charAt(i) === '}') i++;
+      return body;
+    }
+    if (s.charAt(i) === '\\') {
+      const name = readCmdName();
+      const atom = cmdNode(name, null);
+      if (atom) addAtom(row, atom);
+      return row;
+    }
+    const c = s.charAt(i);
+    i++;
+    row.items.push(newLocalTxt(c));
+    return row;
+  }
+
+  function parseRow(stop) {
+    const row = newLocalRow();
+    let guard = 0;
+    while (i < s.length) {
+      if (++guard > 50000) break;
+      skipSpace();
+      if (i >= s.length) break;
+      if (stop && stop()) break;
+      const before = i;
+      const atom = parseAtom(row);
+      if (!atom) break;
+      addAtom(row, atom);
+      if (i === before) i++;
+    }
+    return row;
+  }
+
+  function parseAtom(row) {
+    if (i >= s.length) return null;
+    const c = s.charAt(i);
+
+    if (c === '{') {
+      i++;
+      const body = parseRow(function () { return s.charAt(i) === '}'; });
+      if (s.charAt(i) === '}') i++;
+      return { t: 'group', id: _nodeId++, body: body };
+    }
+
+    if (c === '\\') {
+      const name = readCmdName();
+      return cmdNode(name, row);
+    }
+
+    if (c === MARK) {
+      i++;
+      if (row && !markerRow) markerRow = row;
+      return newLocalTxt(MARK);
+    }
+
+    i++;
+    return newLocalTxt(c);
+  }
+
+  function cmdNode(name, row) {
+    switch (name) {
+      case 'frac':
+      case 'dfrac':
+      case 'tfrac':
+        return { t: 'frac', id: _nodeId++, num: parseArg(), den: parseArg(), style: name };
+
+      case 'sqrt': {
+        skipSpace();
+        let index = null;
+        if (s.charAt(i) === '[') {
+          i++;
+          index = parseRow(function () { return s.charAt(i) === ']'; });
+          if (s.charAt(i) === ']') i++;
+        }
+        return { t: 'sqrt', id: _nodeId++, body: parseArg(), index: index };
+      }
+
+      case 'left': {
+        const open = readDelim();
+        const body = parseRow(function () { return at('\\right'); });
+        let close = '';
+        if (at('\\right')) {
+          i += 6;
+          close = readDelim();
+        }
+        return { t: 'delim', id: _nodeId++, open: open, close: close, body: body };
+      }
+
+      case 'right':
+        readDelim();
+        return null;
+
+      case 'begin': {
+        const env = readGroupRaw().trim();
+        return parseEnv(env);
+      }
+
+      case 'end':
+        readGroupRaw();
+        return null;
+
+      case 'text':
+      case 'mbox':
+      case 'textrm':
+      case 'textnormal':
+        return { t: 'text', id: _nodeId++, text: readGroupRaw() };
+
+      case 'operatorname':
+        return { t: 'opname', id: _nodeId++, text: readGroupRaw() };
+
+      case 'binom':
+        return { t: 'binom', id: _nodeId++, n: parseArg(), k: parseArg() };
+
+      case 'boxed':
+        return { t: 'boxed', id: _nodeId++, body: parseArg() };
+
+      case 'overbrace':
+      case 'underbrace':
+        return { t: 'brace', id: _nodeId++, body: parseArg(), dir: name };
+
+      case 'overset':
+      case 'underset':
+      case 'stackrel': {
+        const top = parseArg();
+        const base = parseArg();
+        return { t: 'stack', id: _nodeId++, top: top, base: base, dir: name };
+      }
+
+      default:
+        break;
+    }
+
+    if (STYLE_CMDS[name]) {
+      const style = STYLE_CMDS[name];
+      const body = parseArg();
+      const styled = styledMap()[style];
+      if (styled) {
+        const letters = singleLetters(body);
+        if (letters) {
+          let out = '';
+          let okAll = true;
+          for (let k = 0; k < letters.length; k++) {
+            const m = styled[letters.charAt(k)];
+            if (!m) { okAll = false; break; }
+            out += m;
+          }
+          if (okAll && out) return newLocalTxt(out);
+        }
+      }
+      return { t: 'style', id: _nodeId++, style: style, body: body };
+    }
+    if (ACCENTS[name]) {
+      return { t: 'accent', id: _nodeId++, accent: name, body: parseArg() };
+    }
+    if (NARY_OPS[name]) {
+      return { t: 'nary', id: _nodeId++, op: name, sub: null, sup: null };
+    }
+    if (name === '\\') {
+      return { t: 'raw', id: _nodeId++, tex: '\\\\' };
+    }
+    if (name === '&' || name === '#' || name === '%' || name === '$' || name === '_' || name === '{' || name === '}') {
+      return newLocalTxt(name);
+    }
+    if (Object.prototype.hasOwnProperty.call(SPACE_CMDS, name)) {
+      const sp = SPACE_CMDS[name];
+      return sp ? newLocalTxt(sp) : null;
+    }
+
+    if (CMD_ALIASES[name] && CMD_ALIASES[name] !== name) return cmdNode(CMD_ALIASES[name], row);
+
+    if (OPNAMES[name]) return { t: 'opname', id: _nodeId++, text: name, cmd: name };
+
+    const key = '\\' + name;
+    if (TEX_TO_GLYPH && TEX_TO_GLYPH.has(key)) return newLocalTxt(TEX_TO_GLYPH.get(key));
+    return { t: 'raw', id: _nodeId++, tex: key };
+  }
+
+  function parseEnv(env) {
+    let colspec = '';
+    if (env === 'array' || env === 'alignat' || env === 'alignedat') {
+      skipSpace();
+      if (s.charAt(i) === '{') colspec = readGroupRaw();
+    }
+
+    const rows = [];
+    let cells = [newLocalRow()];
+    let guard = 0;
+
+    while (i < s.length) {
+      if (++guard > 20000) break;
+      skipSpace();
+      if (at('\\end')) break;
+      if (s.charAt(i) === '&') {
+        i++;
+        cells.push(newLocalRow());
+        continue;
+      }
+      if (s.startsWith('\\\\', i)) {
+        i += 2;
+        rows.push(cells);
+        cells = [newLocalRow()];
+        continue;
+      }
+      const atom = parseAtom(cells[cells.length - 1]);
+      if (!atom) {
+        if (i < s.length) i++;
+        continue;
+      }
+      addAtom(cells[cells.length - 1], atom);
+    }
+
+    rows.push(cells);
+    if (at('\\end')) {
+      i += 4;
+      readGroupRaw();
+    }
+
+    // 去掉尾部纯空行（常见于 \begin{cases} ... \\ \end{cases}）
+    while (rows.length > 1) {
+      const last = rows[rows.length - 1];
+      let empty = true;
+      for (let c = 0; c < last.length; c++) {
+        if (rowHasContent(last[c])) { empty = false; break; }
+      }
+      if (!empty) break;
+      rows.pop();
+    }
+
+    return { t: 'matrix', id: _nodeId++, env: env, rows: rows, colspec: colspec };
+  }
+
+  const root = parseRow(null);
+  normalizeRows(root);
+  return { root: root, markerRow: markerRow };
+}
+
+/* -------------------------------------------------------------------------- */
+/* AST -> LaTeX                                                               */
+/* -------------------------------------------------------------------------- */
+
+function texEscape(text) {
+  const str = String(text === undefined || text === null ? '' : text);
+  let out = '';
+  const chars = Array.from(str);
+  for (let k = 0; k < chars.length; k++) {
+    const ch = chars[k];
+    const mapped = GLYPH_TO_TEX ? GLYPH_TO_TEX.get(ch) : null;
+    if (mapped) {
+      out += mapped;
+      const next = chars[k + 1];
+      // 只有控制序列后跟字母时才需要空格分隔，避免 \alphax
+      if (mapped.charAt(0) === '\\' && next && /[a-zA-Z]/.test(next)) out += ' ';
+      continue;
+    }
+    if (ch === '\n' || ch === '\r') { out += ' '; continue; }
+    if (ch === '\\') { out += '\\backslash '; continue; }
+    if (ch === '~') { out += '\\ '; continue; }
+    if ('%$#&_{}'.indexOf(ch) >= 0) { out += '\\' + ch; continue; }
+    out += ch;
+  }
+  return out;
+}
+
+function texDelim(d) {
+  if (!d) return '.';
+  if (d === '{') return '\\{';
+  if (d === '}') return '\\}';
+  if (d === '‖') return '\\|';
+  if (d === '⟨') return '\\langle';
+  if (d === '⟩') return '\\rangle';
+  if (d === '\\') return '\\backslash ';
+  return d;
+}
+
+function rowToLatex(row) {
+  if (!row || !row.items) return '';
+  let out = '';
+  for (let i = 0; i < row.items.length; i++) out += nodeToLatex(row.items[i]);
+  return out;
+}
+
+function scriptPart(tex, cmd) {
+  if (!tex) return '';
+  return cmd + '{' + tex + '}';
+}
+
+function nodeToLatex(node) {
+  if (!node) return '';
+  switch (node.t) {
+    case 'txt':
+      return texEscape(node.text);
+
+    case 'row':
+      return rowToLatex(node);
+
+    case 'group':
+      return '{' + rowToLatex(node.body) + '}';
+
+    case 'frac': {
+      const cmd = node.style === 'dfrac' || node.style === 'tfrac' ? node.style : 'frac';
+      return '\\' + cmd + '{' + rowToLatex(node.num) + '}{' + rowToLatex(node.den) + '}';
+    }
+
+    case 'sqrt':
+      return '\\sqrt' + (node.index ? '[' + rowToLatex(node.index) + ']' : '') +
+        '{' + rowToLatex(node.body) + '}';
+
+    case 'script': {
+      let base = nodeToLatex(node.base);
+      if (node.base && node.base.t === 'script') base = '{' + base + '}';
+      return base + scriptPart(rowToLatex(node.sub), '_') + scriptPart(rowToLatex(node.sup), '^');
+    }
+
+    case 'nary': {
+      let out = '\\' + node.op;
+      const sub = node.sub ? rowToLatex(node.sub) : '';
+      const sup = node.sup ? rowToLatex(node.sup) : '';
+      if (sub) out += '_{' + sub + '}';
+      if (sup) out += '^{' + sup + '}';
+      return out;
+    }
+
+    case 'delim':
+      return '\\left' + texDelim(node.open) + rowToLatex(node.body) + '\\right' + texDelim(node.close);
+
+    case 'matrix': {
+      const rows = node.rows.map(function (cells) {
+        return cells.map(rowToLatex).join(' & ');
+      });
+      const head = '\\begin{' + node.env + '}' + (node.colspec ? '{' + node.colspec + '}' : '');
+      return head + ' ' + rows.join(' \\\\ ') + ' \\end{' + node.env + '}';
+    }
+
+    case 'text':
+      return '\\text{' + node.text + '}';
+
+    case 'opname':
+      if (node.cmd) return '\\' + node.cmd;
+      return '\\operatorname{' + node.text + '}';
+
+    case 'style': {
+      const back = { rm: 'mathrm', bf: 'mathbf', it: 'mathit', cal: 'mathcal', bb: 'mathbb', frak: 'mathfrak', sf: 'mathsf', tt: 'mathtt' };
+      return '\\' + (back[node.style] || 'mathrm') + '{' + rowToLatex(node.body) + '}';
+    }
+
+    case 'accent':
+      return '\\' + node.accent + '{' + rowToLatex(node.body) + '}';
+
+    case 'binom':
+      return '\\binom{' + rowToLatex(node.n) + '}{' + rowToLatex(node.k) + '}';
+
+    case 'boxed':
+      return '\\boxed{' + rowToLatex(node.body) + '}';
+
+    case 'brace':
+      return '\\' + node.dir + '{' + rowToLatex(node.body) + '}';
+
+    case 'stack': {
+      const cmd = node.dir || 'overset';
+      return '\\' + cmd + '{' + rowToLatex(node.top) + '}{' + rowToLatex(node.base) + '}';
+    }
+
+    case 'raw':
+      return node.tex;
+
+    default:
+      return '';
+  }
+}
+
+/* -------------------------------------------------------------------------- */
 /* LaTeX helpers                                                              */
 /* -------------------------------------------------------------------------- */
 
@@ -185,34 +868,24 @@ function previewOf(item) {
   return s;
 }
 
-/** 找到模板里第一个空位 `{}` 的插入点（大括号之后） */
-function findSlotIndex(tpl) {
-  const i = tpl.indexOf('{}');
-  return i < 0 ? -1 : i + 1;
-}
-
 /** 网页/论文复制来的 LaTeX 清洗 */
 function cleanLatex(raw) {
   let s = String(raw === undefined || raw === null ? '' : raw);
   s = s.replace(/^\uFEFF/, '').trim();
   if (!s) return s;
 
-  // 去掉 markdown 代码围栏
   s = s.replace(/^```[a-zA-Z]*\s*\n?/, '').replace(/\n?```\s*$/, '').trim();
 
-  // 去掉外层 $ / $$ / \[ \] / \( \)
   s = s.replace(/^\$\$([\s\S]*)\$\$$/, '$1').trim();
   s = s.replace(/^\$([\s\S]*)\$$/, '$1').trim();
   s = s.replace(/^\\\[([\s\S]*)\\\]$/, '$1').trim();
   s = s.replace(/^\\\(([\s\S]*)\\\)$/, '$1').trim();
 
-  // 编号/公式环境：外层 environment 拆掉，align 系列转 aligned（Obsidian 可用）
   s = s.replace(/\\begin\{(equation|displaymath|math)\*?\}/g, '');
   s = s.replace(/\\end\{(equation|displaymath|math)\*?\}/g, '');
   s = s.replace(/\\begin\{(align|alignat|gather|multline|flalign|eqnarray)\*?\}(\{[^{}]*\})?/g, '\\begin{aligned}');
   s = s.replace(/\\end\{(align|alignat|gather|multline|flalign|eqnarray)\*?\}/g, '\\end{aligned}');
 
-  // 网页常见冗余标记
   s = s.replace(/\\label\{[^{}]*\}/g, '');
   s = s.replace(/\\tag\*?\{[^{}]*\}/g, '');
   s = s.replace(/\\nonumber/g, '').replace(/\\notag/g, '');
@@ -307,9 +980,9 @@ function findMathSpan(text, offset) {
 
   let best = null;
   for (let k = 0; k < spans.length; k++) {
-    const s = spans[k];
-    if (offset >= s.start && offset <= s.end) {
-      if (!best || (s.end - s.start) < (best.end - best.start)) best = s;
+    const sp = spans[k];
+    if (offset >= sp.start && offset <= sp.end) {
+      if (!best || (sp.end - sp.start) < (best.end - best.start)) best = sp;
     }
   }
   return best;
@@ -492,6 +1165,732 @@ const PALETTES = [
 const PALETTE_MAP = {};
 PALETTES.forEach((p) => { PALETTE_MAP[p.id] = p; });
 
+
+
+/* -------------------------------------------------------------------------- */
+/* 语法树 -> DOM（可视化编辑器）                                              */
+/* -------------------------------------------------------------------------- */
+
+function childRows(node) {
+  const out = [];
+  if (!node) return out;
+  if (node.body) out.push(node.body);
+  if (node.num) out.push(node.num);
+  if (node.den) out.push(node.den);
+  if (node.index) out.push(node.index);
+  if (node.sup) out.push(node.sup);
+  if (node.sub) out.push(node.sub);
+  if (node.base && node.base.t === 'row') out.push(node.base);
+  if (node.n) out.push(node.n);
+  if (node.k) out.push(node.k);
+  if (node.top) out.push(node.top);
+  if (node.rows) {
+    for (let r = 0; r < node.rows.length; r++) {
+      for (let c = 0; c < node.rows[r].length; c++) out.push(node.rows[r][c]);
+    }
+  }
+  return out;
+}
+
+function collectRows(node, acc) {
+  if (!node) return acc;
+  if (node.t === 'row') {
+    acc.push(node);
+    node.items.forEach(function (it) { collectRows(it, acc); });
+    return acc;
+  }
+  childRows(node).forEach(function (r) { collectRows(r, acc); });
+  return acc;
+}
+
+function firstEmptyRow(node) {
+  const rows = collectRows(node, []);
+  for (let i = 0; i < rows.length; i++) {
+    if (!rowHasContent(rows[i])) return rows[i];
+  }
+  return rows[0] || null;
+}
+
+function lastEmptyRow(node) {
+  const rows = collectRows(node, []);
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (!rowHasContent(rows[i])) return rows[i];
+  }
+  return rows[rows.length - 1] || null;
+}
+
+/** 找到拥有 targetRow 的父节点：返回 { row, index } */
+function findParentNode(root, targetRow) {
+  if (!root) return null;
+  const items = root.items || [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const kids = childRows(it);
+    for (let k = 0; k < kids.length; k++) {
+      if (kids[k] === targetRow) return { row: root, index: i, node: it };
+    }
+    for (let k = 0; k < kids.length; k++) {
+      const deeper = findParentNode(kids[k], targetRow);
+      if (deeper) return deeper;
+    }
+  }
+  return null;
+}
+
+function renderRowEl(row, ctx) {
+  const el = h('span', 'mp-row');
+  el.setAttribute('data-row', String(row.id));
+  ctx.rowEls.set(row.id, el);
+
+  if (!row.items.length) row.items.push(newTxt(''));
+
+  for (let i = 0; i < row.items.length; i++) {
+    const node = row.items[i];
+    el.appendChild(renderNodeEl(node, row, ctx));
+  }
+  return el;
+}
+
+function renderTxtEl(node, row, ctx) {
+  const el = h('span', 'mp-txt');
+  el.setAttribute('contenteditable', 'true');
+  el.setAttribute('spellcheck', 'false');
+  el.setAttribute('data-node', String(node.id));
+  el.classList.toggle('is-empty', !node.text);
+  if (row === ctx.root) el.setAttribute('data-ph', '点下方符号，或直接输入');
+  else el.setAttribute('data-ph', '□');
+  el.textContent = node.text || '';
+  ctx.txtIndex.set(node.id, { node: node, row: row, el: el });
+  return el;
+}
+
+function renderNodeEl(node, row, ctx) {
+  if (!node) return h('span');
+
+  switch (node.t) {
+    case 'txt':
+      return renderTxtEl(node, row, ctx);
+
+    case 'group': {
+      const el = h('span', 'mp-group');
+      el.appendChild(renderRowEl(node.body, ctx));
+      return el;
+    }
+
+    case 'frac': {
+      const el = h('span', 'mp-frac');
+      const num = h('span', 'mp-cell mp-num');
+      num.appendChild(renderRowEl(node.num, ctx));
+      const bar = h('span', 'mp-bar');
+      const den = h('span', 'mp-cell mp-den');
+      den.appendChild(renderRowEl(node.den, ctx));
+      el.appendChild(num);
+      el.appendChild(bar);
+      el.appendChild(den);
+      return el;
+    }
+
+    case 'sqrt': {
+      const el = h('span', 'mp-sqrt');
+      const idx = h('span', 'mp-sqrt-idx');
+      if (node.index) idx.appendChild(renderRowEl(node.index, ctx));
+      idx.classList.toggle('is-empty', !node.index);
+      el.appendChild(idx);
+      el.appendChild(h('span', 'mp-radical', '√'));
+      const body = h('span', 'mp-sqrt-body');
+      body.appendChild(renderRowEl(node.body, ctx));
+      el.appendChild(body);
+      return el;
+    }
+
+    case 'script': {
+      const el = h('span', 'mp-script');
+      const base = h('span', 'mp-script-base');
+      if (node.base && node.base.t === 'row') base.appendChild(renderRowEl(node.base, ctx));
+      else if (node.base) base.appendChild(renderNodeEl(node.base, row, ctx));
+      const scripts = h('span', 'mp-scripts');
+      const sup = h('span', 'mp-sup');
+      const sub = h('span', 'mp-sub');
+      if (node.sup) sup.appendChild(renderRowEl(node.sup, ctx));
+      else sup.classList.add('is-empty');
+      if (node.sub) sub.appendChild(renderRowEl(node.sub, ctx));
+      else sub.classList.add('is-empty');
+      scripts.appendChild(sup);
+      scripts.appendChild(sub);
+      el.appendChild(base);
+      el.appendChild(scripts);
+      return el;
+    }
+
+    case 'nary': {
+      const below = !!NARY_BELOW[node.op];
+      const el = h('span', 'mp-nary ' + (below ? 'is-below' : 'is-side'));
+      const op = h('span', 'mp-nary-op', NARY_OPS[node.op] ? glyphOfOp(node.op) : node.op);
+      if (below) {
+        const sup = h('span', 'mp-lim mp-lim-sup');
+        if (node.sup) sup.appendChild(renderRowEl(node.sup, ctx)); else sup.classList.add('is-empty');
+        const sub = h('span', 'mp-lim mp-lim-sub');
+        if (node.sub) sub.appendChild(renderRowEl(node.sub, ctx)); else sub.classList.add('is-empty');
+        el.appendChild(sup);
+        el.appendChild(op);
+        el.appendChild(sub);
+      } else {
+        const scripts = h('span', 'mp-scripts mp-scripts-side');
+        const sup = h('span', 'mp-sup');
+        if (node.sup) sup.appendChild(renderRowEl(node.sup, ctx)); else sup.classList.add('is-empty');
+        const sub = h('span', 'mp-sub');
+        if (node.sub) sub.appendChild(renderRowEl(node.sub, ctx)); else sub.classList.add('is-empty');
+        scripts.appendChild(sup);
+        scripts.appendChild(sub);
+        el.appendChild(op);
+        el.appendChild(scripts);
+      }
+      return el;
+    }
+
+    case 'delim': {
+      const el = h('span', 'mp-delim');
+      el.appendChild(h('span', 'mp-d mp-d-open', node.open || ''));
+      el.appendChild(renderRowEl(node.body, ctx));
+      el.appendChild(h('span', 'mp-d mp-d-close', node.close || ''));
+      return el;
+    }
+
+    case 'matrix':
+      return renderMatrixEl(node, ctx);
+
+    case 'text': {
+      const el = h('span', 'mp-text mp-txt');
+      el.setAttribute('contenteditable', 'true');
+      el.setAttribute('spellcheck', 'false');
+      el.setAttribute('data-node', String(node.id));
+      el.classList.toggle('is-empty', !node.text);
+      el.setAttribute('data-ph', '文本');
+      el.textContent = node.text || '';
+      ctx.txtIndex.set(node.id, { node: node, row: null, el: el, isText: true });
+      return el;
+    }
+
+    case 'opname':
+      return h('span', 'mp-opname', node.text || '');
+
+    case 'style': {
+      const el = h('span', 'mp-style mp-style-' + node.style);
+      el.appendChild(renderRowEl(node.body, ctx));
+      return el;
+    }
+
+    case 'accent': {
+      const el = h('span', 'mp-accent mp-accent-' + node.accent);
+      const mark = h('span', 'mp-accent-mark', ACCENTS[node.accent] || '');
+      const body = h('span', 'mp-accent-body');
+      body.appendChild(renderRowEl(node.body, ctx));
+      el.appendChild(mark);
+      el.appendChild(body);
+      return el;
+    }
+
+    case 'binom': {
+      const el = h('span', 'mp-binom');
+      el.appendChild(h('span', 'mp-d mp-d-open', '('));
+      const stack = h('span', 'mp-binom-stack');
+      const top = h('span', 'mp-cell mp-num');
+      top.appendChild(renderRowEl(node.n, ctx));
+      const bot = h('span', 'mp-cell mp-den');
+      bot.appendChild(renderRowEl(node.k, ctx));
+      stack.appendChild(top);
+      stack.appendChild(bot);
+      el.appendChild(stack);
+      el.appendChild(h('span', 'mp-d mp-d-close', ')'));
+      return el;
+    }
+
+    case 'boxed': {
+      const el = h('span', 'mp-boxed');
+      el.appendChild(renderRowEl(node.body, ctx));
+      return el;
+    }
+
+    case 'brace': {
+      const el = h('span', 'mp-brace-node ' + (node.dir === 'overbrace' ? 'is-over' : 'is-under'));
+      const mark = h('span', 'mp-brace-mark', node.dir === 'overbrace' ? '⏞' : '⏟');
+      const body = h('span', 'mp-brace-body');
+      body.appendChild(renderRowEl(node.body, ctx));
+      if (node.dir === 'overbrace') { el.appendChild(mark); el.appendChild(body); }
+      else { el.appendChild(body); el.appendChild(mark); }
+      return el;
+    }
+
+    case 'stack': {
+      const el = h('span', 'mp-stack-node mp-stack-' + (node.dir || 'overset'));
+      const top = h('span', 'mp-stack-top');
+      top.appendChild(renderRowEl(node.top, ctx));
+      const base = h('span', 'mp-stack-base');
+      base.appendChild(renderRowEl(node.base, ctx));
+      if ((node.dir || '') === 'underset') { el.appendChild(base); el.appendChild(top); }
+      else { el.appendChild(top); el.appendChild(base); }
+      return el;
+    }
+
+    case 'raw':
+      return h('span', 'mp-raw', node.tex || '');
+
+    case 'row':
+      return renderRowEl(node, ctx);
+
+    default:
+      return h('span');
+  }
+}
+
+function glyphOfOp(op) {
+  const key = '\\' + op;
+  if (TEX_TO_GLYPH && TEX_TO_GLYPH.has(key)) return TEX_TO_GLYPH.get(key);
+  const fallback = {
+    sum: '∑', prod: '∏', coprod: '∐', int: '∫', iint: '∬', iiint: '∭',
+    oint: '∮', bigcup: '⋃', bigcap: '⋂'
+  };
+  return fallback[op] || op;
+}
+
+function renderMatrixEl(node, ctx) {
+  const el = h('span', 'mp-matrix mp-env-' + node.env);
+  const table = h('span', 'mp-mtable');
+  const isAligned = node.env === 'aligned' || node.env === 'align' || node.env === 'alignat';
+
+  node.rows.forEach(function (cells, r) {
+    const rowEl = h('span', 'mp-mrow');
+    cells.forEach(function (cellRow, c) {
+      const cell = h('span', 'mp-mcell');
+      if (isAligned) cell.classList.add(c % 2 === 0 ? 'is-right' : 'is-left');
+      cell.appendChild(renderRowEl(cellRow, ctx));
+      rowEl.appendChild(cell);
+    });
+    table.appendChild(rowEl);
+  });
+
+  el.appendChild(table);
+  return el;
+}
+
+/* -------------------------------------------------------------------------- */
+/* 光标工具                                                                   */
+/* -------------------------------------------------------------------------- */
+
+function caretOffsetIn(el) {
+  const sel = window.getSelection ? window.getSelection() : null;
+  if (!sel || !sel.rangeCount) return null;
+  const range = sel.getRangeAt(0);
+  if (!range || !el.contains(range.endContainer)) return null;
+  const pre = range.cloneRange();
+  pre.selectNodeContents(el);
+  try { pre.setEnd(range.endContainer, range.endOffset); } catch (e) { return null; }
+  return pre.toString().length;
+}
+
+function setCaretIn(el, offset) {
+  if (!el) return;
+  try { el.focus(); } catch (e) { /* ignore */ }
+  const sel = window.getSelection ? window.getSelection() : null;
+  if (!sel) return;
+  const range = document.createRange();
+  const walker = document.createTreeWalker(el, 4 /* SHOW_TEXT */, null);
+  let acc = 0;
+  let target = null;
+  let n;
+  while ((n = walker.nextNode())) {
+    const len = n.nodeValue ? n.nodeValue.length : 0;
+    if (acc + len >= offset) { target = n; break; }
+    acc += len;
+  }
+  try {
+    if (target) {
+      range.setStart(target, Math.max(0, Math.min(offset - acc, target.nodeValue.length)));
+    } else {
+      range.selectNodeContents(el);
+    }
+    range.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  } catch (e) { /* ignore */ }
+}
+
+/* -------------------------------------------------------------------------- */
+/* 可视化画布                                                                 */
+/* -------------------------------------------------------------------------- */
+
+class MathCanvas {
+  constructor(opts) {
+    const options = opts || {};
+    this.onChange = typeof options.onChange === 'function' ? options.onChange : function () {};
+    this.root = newRow();
+    normalizeRows(this.root);
+    this.ctx = null;
+    this.activeTxt = null;
+    this.el = h('div', 'mp-canvas');
+    this.el.setAttribute('data-role', 'math-canvas');
+    this.bind();
+    this.render();
+  }
+
+  bind() {
+    const self = this;
+
+    this.el.addEventListener('input', function (e) {
+      self.onInput(e);
+    });
+
+    this.el.addEventListener('keydown', function (e) {
+      self.onKeyDown(e);
+    });
+
+    this.el.addEventListener('focusin', function (e) {
+      const t = e.target;
+      if (t && t.classList && t.classList.contains('mp-txt')) self.activeTxt = t;
+    });
+
+    this.el.addEventListener('mousedown', function (e) {
+      self.onMouseDown(e);
+    });
+
+    this.el.addEventListener('paste', function (e) {
+      self.onPaste(e);
+    });
+  }
+
+  render() {
+    clear(this.el);
+    this.ctx = { root: this.root, txtIndex: new Map(), rowEls: new Map() };
+    this.el.appendChild(renderRowEl(this.root, this.ctx));
+    this.el.classList.toggle('is-empty', !rowHasContent(this.root));
+  }
+
+  /* ------------------------------ 数据同步 ------------------------------ */
+
+  setLatex(tex) {
+    const parsed = parseLatex(tex);
+    this.root = parsed.root;
+    normalizeRows(this.root);
+    this.render();
+    this.emit();
+  }
+
+  getLatex() {
+    return rowToLatex(this.root).replace(/\s+$/g, '');
+  }
+
+  isEmpty() {
+    return !rowHasContent(this.root);
+  }
+
+  emit() {
+    this.onChange(this.getLatex());
+  }
+
+  onInput(e) {
+    const t = e.target;
+    if (!t || !t.classList || !t.classList.contains('mp-txt')) return;
+    const id = Number(t.getAttribute('data-node'));
+    const info = this.ctx.txtIndex.get(id);
+    if (!info) return;
+    let text = t.textContent || '';
+    text = text.replace(/[\r\n]+/g, ' ');
+    info.node.text = text;
+    t.classList.toggle('is-empty', !text);
+    this.el.classList.toggle('is-empty', !rowHasContent(this.root));
+    this.emit();
+  }
+
+  onPaste(e) {
+    e.preventDefault();
+    const data = e.clipboardData || window.clipboardData;
+    const raw = data ? data.getData('text') : '';
+    if (!raw) return;
+
+    if (this.isEmpty()) {
+      const cleaned = cleanLatex(raw);
+      if (cleaned) { this.setLatex(cleaned); this.focusEnd(); return; }
+    }
+    this.insertPlainText(raw);
+  }
+
+  /* ------------------------------ 插入操作 ------------------------------ */
+
+  activeTxtEl() {
+    if (this.activeTxt && this.el.contains(this.activeTxt)) return this.activeTxt;
+    const first = this.el.querySelector('.mp-txt');
+    this.activeTxt = first;
+    return first;
+  }
+
+  locateCaret() {
+    const el = this.activeTxtEl();
+    if (!el) return null;
+    const id = Number(el.getAttribute('data-node'));
+    const info = this.ctx.txtIndex.get(id);
+    if (!info) return null;
+    let off = null;
+    if (document.activeElement === el) off = caretOffsetIn(el);
+    if (off === null || off === undefined) off = (info.node.text || '').length;
+    return { row: info.row, node: info.node, el: el, off: Math.min(off, (info.node.text || '').length) };
+  }
+
+  insertPlainText(text) {
+    const loc = this.locateCaret();
+    if (!loc) return;
+    this.insertInto(loc, newTxt(String(text)), String(text).length);
+  }
+
+  insertInto(loc, node, caretBack) {
+    const row = loc.row;
+    const info = loc.row ? null : null;
+    if (!row) return;
+
+    if (loc.node && loc.node.t === 'text') {
+      const text = loc.node.text || '';
+      loc.node.text = text.slice(0, loc.off) + (node.text || '') + text.slice(loc.off);
+      this.render();
+      this.focusNode(loc.node, loc.off + (node.text || '').length);
+      this.emit();
+      return;
+    }
+
+    const text = loc.node ? (loc.node.text || '') : '';
+    const idx = row.items.indexOf(loc.node);
+    const before = text.slice(0, loc.off);
+    const after = text.slice(loc.off);
+    const repl = [];
+    if (before) repl.push(newTxt(before));
+    repl.push(node);
+    if (after) repl.push(newTxt(after));
+    if (idx >= 0) row.items.splice(idx, 1, ...repl);
+    else row.items.push(...repl);
+
+    normalizeRows(this.root);
+    this.render();
+    this.emit();
+  }
+
+  insertGlyph(glyph) {
+    const loc = this.locateCaret();
+    if (!loc) return false;
+    const text = loc.node ? (loc.node.text || '') : '';
+    const off = loc.off;
+    const next = text.slice(0, off) + glyph + text.slice(off);
+
+    if (loc.node && loc.node.t === 'txt') {
+      loc.node.text = next;
+      this.render();
+      this.focusNode(loc.node, off + glyph.length);
+    } else {
+      this.insertInto(loc, newTxt(glyph));
+      this.focusEnd();
+    }
+    this.emit();
+    return true;
+  }
+
+  insertTemplate(tex) {
+    const parsed = parseLatex(String(tex).replace(/@/g, MARK));
+    let node = parsed.root.items.length === 1
+      ? parsed.root.items[0]
+      : { t: 'group', id: _nodeId++, body: parsed.root };
+
+    const markerRow = stripMark(node) || parsed.markerRow;
+
+    const loc = this.locateCaret();
+    if (!loc) return false;
+
+    const text = loc.node ? (loc.node.text || '') : '';
+    const idx = loc.row.items.indexOf(loc.node);
+    const before = text.slice(0, loc.off);
+    const after = text.slice(loc.off);
+    const repl = [];
+    if (before) repl.push(newTxt(before));
+    repl.push(node);
+    if (after) repl.push(newTxt(after));
+
+    if (idx >= 0) loc.row.items.splice(idx, 1, ...repl);
+    else loc.row.items.push(...repl);
+
+    normalizeRows(this.root);
+    this.render();
+    this.emit();
+
+    const target = markerRow || firstEmptyRow(node);
+    this.focusRow(target);
+    return true;
+  }
+
+  /* ------------------------------ 键盘行为 ------------------------------ */
+
+  onKeyDown(e) {
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      this.moveFocus(e.shiftKey ? -1 : 1);
+      return;
+    }
+
+    if (e.key === 'Backspace' || e.key === 'Delete') {
+      const el = this.activeTxtEl();
+      if (el && !(el.textContent || '').length) {
+        if (this.deleteParentOfActive()) e.preventDefault();
+      }
+      return;
+    }
+
+    if (e.key === '^' || e.key === '_') {
+      e.preventDefault();
+      this.createScript(e.key === '^' ? 'sup' : 'sub');
+      return;
+    }
+
+    if (e.key === 'Enter') {
+      const el = this.activeTxtEl();
+      const isText = el && el.classList.contains('mp-text');
+      if (!isText) e.preventDefault();
+      return;
+    }
+
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      const el = this.activeTxtEl();
+      if (!el) return;
+      const off = caretOffsetIn(el);
+      const len = (el.textContent || '').length;
+      if (e.key === 'ArrowLeft' && off === 0) {
+        const prev = this.prevTxtEl(el);
+        if (prev) { e.preventDefault(); setCaretIn(prev, (prev.textContent || '').length); }
+      } else if (e.key === 'ArrowRight' && off === len) {
+        const next = this.nextTxtEl(el);
+        if (next) { e.preventDefault(); setCaretIn(next, 0); }
+      }
+    }
+  }
+
+  createScript(kind) {
+    const loc = this.locateCaret();
+    if (!loc || !loc.row) return;
+
+    const text = loc.node ? (loc.node.text || '') : '';
+    const before = text.slice(0, loc.off);
+    const after = text.slice(loc.off);
+    const base = newTxt(before);
+    const scriptRow = newRow();
+    const script = {
+      t: 'script',
+      id: _nodeId++,
+      base: base,
+      sup: kind === 'sup' ? scriptRow : null,
+      sub: kind === 'sub' ? scriptRow : null
+    };
+
+    const idx = loc.row.items.indexOf(loc.node);
+    const repl = [script];
+    if (after) repl.push(newTxt(after));
+    if (idx >= 0) loc.row.items.splice(idx, 1, ...repl);
+    else loc.row.items.push(...repl);
+
+    normalizeRows(this.root);
+    this.render();
+    this.focusRow(scriptRow);
+    this.emit();
+  }
+
+  deleteParentOfActive() {
+    const el = this.activeTxtEl();
+    if (!el) return false;
+    const info = this.ctx.txtIndex.get(Number(el.getAttribute('data-node')));
+    if (!info || !info.row || info.row === this.root) return false;
+
+    const parent = findParentNode(this.root, info.row);
+    if (!parent) return false;
+
+    const idx = parent.row.items.indexOf(parent.node);
+    if (idx < 0) return false;
+    parent.row.items.splice(idx, 1);
+    normalizeRows(this.root);
+    this.render();
+
+    // 光标回到删除位置的相邻文本
+    const focusRow = parent.row.items[Math.max(0, idx - 1)];
+    let target = null;
+    if (focusRow && focusRow.t === 'row') target = focusRow;
+    if (!target) target = parent.row;
+    this.focusRow(target);
+    this.emit();
+    return true;
+  }
+
+  /* ------------------------------ 焦点移动 ------------------------------ */
+
+  txtEls() {
+    return Array.prototype.slice.call(this.el.querySelectorAll('.mp-txt'));
+  }
+
+  nextTxtEl(el) {
+    const list = this.txtEls();
+    const i = list.indexOf(el);
+    return i >= 0 && i + 1 < list.length ? list[i + 1] : null;
+  }
+
+  prevTxtEl(el) {
+    const list = this.txtEls();
+    const i = list.indexOf(el);
+    return i > 0 ? list[i - 1] : null;
+  }
+
+  moveFocus(dir) {
+    const el = this.activeTxtEl();
+    if (!el) { this.focusEnd(); return; }
+    const next = dir > 0 ? this.nextTxtEl(el) : this.prevTxtEl(el);
+    if (next) setCaretIn(next, dir > 0 ? 0 : (next.textContent || '').length);
+    else if (dir > 0) setCaretIn(el, (el.textContent || '').length);
+  }
+
+  focusRow(row) {
+    if (!row || !this.ctx) return;
+    let el = this.ctx.rowEls.get(row.id);
+    if (!el && row.t === 'row') {
+      // 该行可能刚被替换，退回根行
+      el = this.ctx.rowEls.get(this.root.id);
+    }
+    if (!el) return;
+    const txt = el.querySelector('.mp-txt');
+    if (txt) setCaretIn(txt, (txt.textContent || '').length);
+  }
+
+  focusNode(node, offset) {
+    if (!node || !this.ctx) return;
+    const info = this.ctx.txtIndex.get(node.id);
+    if (!info) return;
+    setCaretIn(info.el, offset === undefined ? (node.text || '').length : offset);
+  }
+
+  focusEnd() {
+    const list = this.txtEls();
+    const el = list[list.length - 1];
+    if (el) setCaretIn(el, (el.textContent || '').length);
+  }
+
+  onMouseDown(e) {
+    const target = e.target;
+    if (!target) return;
+    if (target.classList && target.classList.contains('mp-txt')) return;
+    const rowEl = target.closest ? target.closest('.mp-row') : null;
+    if (!rowEl) return;
+    const txt = rowEl.querySelector('.mp-txt');
+    if (txt) {
+      e.preventDefault();
+      setCaretIn(txt, (txt.textContent || '').length);
+    }
+  }
+
+  destroy() {
+    clear(this.el);
+  }
+}
+
+
 /* -------------------------------------------------------------------------- */
 /* 公式编辑器模态                                                             */
 /* -------------------------------------------------------------------------- */
@@ -504,6 +1903,7 @@ class MathEditorModal extends Modal {
     this.display = typeof this.ctx.display === 'boolean'
       ? this.ctx.display
       : plugin.settings.insertMode === 'block';
+    this.mode = 'visual';
     this.paletteId = 'common';
     this.query = '';
     this.matrixStyle = 'paren';
@@ -513,60 +1913,79 @@ class MathEditorModal extends Modal {
   onOpen() {
     this.modalEl.classList.add('math-palette-modal');
     const content = this.contentEl;
-    content.classList.add('mt-body');
+    content.classList.add('mpe-body');
     clear(content);
 
     this.buildHeader(content);
 
-    const main = h('div', 'mt-main');
+    const main = h('div', 'mpe-main');
     content.appendChild(main);
-    this.buildPalette(main);
     this.buildEditor(main);
+    this.buildPalette(main);
     this.buildFooter(content);
 
-    this.ta.value = this.ctx.latex || '';
     this.setPalette('common');
-    this.refreshSeg();
-    this.renderPreviewNow();
+    this.applyModeUI();
+    this.refreshStrip();
+
+    const initial = this.ctx.latex || '';
+    if (initial) this.setFormula(initial);
 
     const self = this;
     window.setTimeout(function () {
       try {
-        self.ta.focus();
-        const n = self.ta.value.length;
-        self.ta.setSelectionRange(n, n);
+        if (self.mode === 'visual') self.canvas.focusEnd();
+        else self.ta.focus();
       } catch (e) { /* ignore */ }
     }, 40);
   }
 
   onClose() {
     if (this._previewTimer) window.clearTimeout(this._previewTimer);
-    this.contentEl.classList.remove('mt-body');
+    this.contentEl.classList.remove('mpe-body');
     clear(this.contentEl);
   }
 
   /* ------------------------------ header ------------------------------ */
 
   buildHeader(parent) {
-    const head = h('div', 'mt-header');
-    const titleWrap = h('div', 'mt-title-wrap');
-    const ic = h('span', 'mt-title-icon');
+    const head = h('div', 'mpe-header');
+
+    const titleWrap = h('div', 'mpe-title-wrap');
+    const ic = h('span', 'mpe-title-icon');
     putIcon(ic, 'sigma');
     titleWrap.appendChild(ic);
-    titleWrap.appendChild(h('span', 'mt-title', '公式编辑器'));
+    const texts = h('div', 'mpe-title-texts');
+    texts.appendChild(h('div', 'mpe-title', '公式编辑器'));
+    texts.appendChild(h('div', 'mpe-subtitle', '可视化结构编辑'));
+    titleWrap.appendChild(texts);
     head.appendChild(titleWrap);
 
-    const seg = h('div', 'mt-seg');
-    this.segInline = h('button', 'mt-seg-btn', '行内 $x$');
-    this.segBlock = h('button', 'mt-seg-btn', '独立 $$x$$');
+    const right = h('div', 'mpe-header-right');
+
+    const modeSeg = h('div', 'mpe-seg');
+    this.modeVisualBtn = h('button', 'mpe-seg-btn', '可视化');
+    this.modeSourceBtn = h('button', 'mpe-seg-btn', '源码');
+    this.modeVisualBtn.type = 'button';
+    this.modeSourceBtn.type = 'button';
+    this.modeVisualBtn.addEventListener('click', () => this.switchMode('visual'));
+    this.modeSourceBtn.addEventListener('click', () => this.switchMode('source'));
+    modeSeg.appendChild(this.modeVisualBtn);
+    modeSeg.appendChild(this.modeSourceBtn);
+    right.appendChild(modeSeg);
+
+    const seg = h('div', 'mpe-seg');
+    this.segInline = h('button', 'mpe-seg-btn', '行内');
+    this.segBlock = h('button', 'mpe-seg-btn', '独立');
     this.segInline.type = 'button';
     this.segBlock.type = 'button';
     this.segInline.addEventListener('click', () => this.setDisplay(false));
     this.segBlock.addEventListener('click', () => this.setDisplay(true));
     seg.appendChild(this.segInline);
     seg.appendChild(this.segBlock);
-    head.appendChild(seg);
+    right.appendChild(seg);
 
+    head.appendChild(right);
     parent.appendChild(head);
   }
 
@@ -574,6 +1993,10 @@ class MathEditorModal extends Modal {
     if (!this.segInline || !this.segBlock) return;
     this.segInline.classList.toggle('is-active', !this.display);
     this.segBlock.classList.toggle('is-active', this.display);
+    if (this.modeVisualBtn && this.modeSourceBtn) {
+      this.modeVisualBtn.classList.toggle('is-active', this.mode === 'visual');
+      this.modeSourceBtn.classList.toggle('is-active', this.mode === 'source');
+    }
   }
 
   setDisplay(v) {
@@ -581,27 +2004,177 @@ class MathEditorModal extends Modal {
     this.refreshSeg();
   }
 
-  /* ------------------------------ palette ----------------------------- */
+  /* ------------------------------ 编辑区 ------------------------------ */
+
+  buildEditor(parent) {
+    const wrap = h('div', 'mpe-editor');
+
+    const bar = h('div', 'mpe-editor-bar');
+    bar.appendChild(h('span', 'mpe-label', '编辑区'));
+    this.editorHint = h('span', 'mpe-hint', '点击方框就地输入 · Tab 切换空位 · 输入 ^ / _ 生成上下标');
+    bar.appendChild(this.editorHint);
+    wrap.appendChild(bar);
+
+    const card = h('div', 'mpe-card');
+    this.cardEl = card;
+
+    this.canvas = new MathCanvas({
+      onChange: () => {
+        if (this.mode === 'visual') this.refreshStrip();
+      }
+    });
+    card.appendChild(this.canvas.el);
+
+    const self = this;
+    this.ta = document.createElement('textarea');
+    this.ta.className = 'mpe-source-input';
+    this.ta.spellcheck = false;
+    this.ta.setAttribute('wrap', 'soft');
+    this.ta.addEventListener('input', function () {
+      self.refreshStrip();
+      self.schedulePreview();
+    });
+    this.ta.addEventListener('keydown', function (e) {
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'Enter' || e.keyCode === 13)) {
+        e.preventDefault();
+        self.commit();
+      }
+    });
+    this.ta.addEventListener('paste', function (ev) {
+      if (!self.plugin.settings.autoCleanPaste) return;
+      const data = ev.clipboardData || window.clipboardData;
+      if (!data) return;
+      const raw = data.getData('text');
+      if (!raw) return;
+      if (!/\$|\\[a-zA-Z]|\\begin/.test(raw)) return;
+      const cleaned = cleanLatex(raw);
+      if (!cleaned || cleaned === raw) return;
+      ev.preventDefault();
+      const start = self.ta.selectionStart;
+      const end = self.ta.selectionEnd;
+      self.ta.setRangeText(cleaned, start, end, 'end');
+      self.refreshStrip();
+      self.schedulePreview();
+    });
+    card.appendChild(this.ta);
+
+    wrap.appendChild(card);
+
+    // LaTeX 输出条
+    const strip = h('div', 'mpe-strip');
+    this.stripPreview = h('div', 'mpe-strip-preview');
+    this.stripCode = h('code', 'mpe-strip-code');
+    const copy = h('button', 'mpe-strip-copy', '复制');
+    copy.type = 'button';
+    copy.title = '复制 LaTeX';
+    copy.addEventListener('click', function () {
+      const tex = self.getLatex();
+      if (!tex) return;
+      try {
+        navigator.clipboard.writeText(tex);
+        new Notice('已复制 LaTeX');
+      } catch (e) {
+        new Notice('复制失败');
+      }
+    });
+    strip.appendChild(this.stripPreview);
+    strip.appendChild(this.stripCode);
+    strip.appendChild(copy);
+    wrap.appendChild(strip);
+
+    parent.appendChild(wrap);
+  }
+
+  switchMode(mode) {
+    if (mode === this.mode) { this.applyModeUI(); return; }
+    if (mode === 'source') {
+      this.ta.value = this.canvas.getLatex();
+    } else {
+      const tex = this.ta.value.trim();
+      this.canvas.setLatex(tex);
+      this.canvas.focusEnd();
+    }
+    this.mode = mode;
+    this.applyModeUI();
+    this.refreshStrip();
+  }
+
+  applyModeUI() {
+    if (!this.cardEl) return;
+    const visual = this.mode === 'visual';
+    this.cardEl.classList.toggle('is-source', !visual);
+    if (this.editorHint) {
+      this.editorHint.textContent = visual
+        ? '点击方框就地输入 · Tab 切换空位 · 输入 ^ / _ 生成上下标'
+        : '直接书写 LaTeX · Ctrl/⌘ + Enter 插入';
+    }
+    if (this.tidyBtn) this.tidyBtn.classList.toggle('is-hidden', visual);
+    this.refreshSeg();
+  }
+
+  setFormula(tex) {
+    this.canvas.setLatex(tex);
+    this.ta.value = this.canvas.getLatex();
+    this.refreshStrip();
+  }
+
+  getLatex() {
+    if (this.mode === 'source') return (this.ta.value || '').trim();
+    return (this.canvas.getLatex() || '').trim();
+  }
+
+  refreshStrip() {
+    const latex = this.getLatex();
+    if (this.stripCode) {
+      this.stripCode.textContent = latex || '（空）';
+      this.stripCode.title = latex;
+    }
+    if (this.stripPreview) {
+      this.stripPreview.classList.toggle('is-visible', this.mode === 'source');
+      if (this.mode === 'source') this.renderStripPreview(latex);
+    }
+  }
+
+  renderStripPreview(latex) {
+    const box = this.stripPreview;
+    if (!box) return;
+    clear(box);
+    if (!latex) return;
+    renderMath(box, latex, false);
+  }
+
+  schedulePreview() {
+    if (this._previewTimer) window.clearTimeout(this._previewTimer);
+    const self = this;
+    this._previewTimer = window.setTimeout(function () {
+      self._previewTimer = 0;
+      if (self.mode === 'source') self.renderStripPreview(self.getLatex());
+    }, 120);
+  }
+
+  /* ------------------------------ 符号面板 ---------------------------- */
 
   buildPalette(parent) {
-    const col = h('div', 'mt-palette');
+    const col = h('div', 'mpe-palette');
     this.paletteEl = col;
 
+    const searchRow = h('div', 'mpe-search-row');
     const search = document.createElement('input');
     search.type = 'text';
-    search.className = 'mt-search';
+    search.className = 'mpe-search';
     search.placeholder = '搜索：积分 / matrix / alpha';
     search.addEventListener('input', () => {
       this.query = search.value.trim().toLowerCase();
       this.renderGrid();
     });
     this.searchEl = search;
-    col.appendChild(search);
+    searchRow.appendChild(search);
+    col.appendChild(searchRow);
 
-    this.tabBar = h('div', 'mt-tabs');
+    this.tabBar = h('div', 'mpe-tabs');
     col.appendChild(this.tabBar);
 
-    this.gridEl = h('div', 'mt-grid-scroll');
+    this.gridEl = h('div', 'mpe-grid-scroll');
     col.appendChild(this.gridEl);
 
     parent.appendChild(col);
@@ -612,7 +2185,7 @@ class MathEditorModal extends Modal {
     clear(this.tabBar);
     const tabs = PALETTES.concat([{ id: 'fav', name: '收藏' }, { id: 'recent', name: '最近' }]);
     tabs.forEach((p) => {
-      const b = h('button', 'mt-tab', p.name);
+      const b = h('button', 'mpe-tab', p.name);
       b.type = 'button';
       b.dataset.id = p.id;
       b.addEventListener('click', () => this.setPalette(p.id));
@@ -657,11 +2230,11 @@ class MathEditorModal extends Modal {
     if (this.query) {
       const items = this.searchItems(this.query);
       if (!items.length) {
-        this.gridEl.appendChild(h('div', 'mt-empty', '没有匹配 “' + this.query + '” 的符号或模板'));
+        this.gridEl.appendChild(h('div', 'mpe-empty', '没有匹配 “' + this.query + '” 的符号或模板'));
         return;
       }
-      this.gridEl.appendChild(h('div', 'mt-section-label', '搜索结果 · ' + items.length));
-      const grid = h('div', 'mt-grid');
+      this.gridEl.appendChild(h('div', 'mpe-section-label', '搜索结果 · ' + items.length));
+      const grid = h('div', 'mpe-grid');
       items.forEach((it) => grid.appendChild(this.symButton(it)));
       this.gridEl.appendChild(grid);
       return;
@@ -672,20 +2245,20 @@ class MathEditorModal extends Modal {
     if (this.paletteId === 'recent') { this.renderRecentPanel(); return; }
 
     const items = this.itemsOf(this.paletteId);
-    const grid = h('div', 'mt-grid');
+    const grid = h('div', 'mpe-grid');
     items.forEach((it) => grid.appendChild(this.symButton(it)));
     this.gridEl.appendChild(grid);
   }
 
   symButton(item) {
-    const btn = h('button', 'mt-sym');
+    const btn = h('button', 'mpe-sym');
     btn.type = 'button';
     btn.title = (item.tip ? item.tip + '\n' : '') + (item.t || '');
 
     if (item.g) {
-      btn.appendChild(h('span', 'mt-glyph', item.g));
+      btn.appendChild(h('span', 'mpe-glyph', item.g));
     } else {
-      const box = h('span', 'mt-tex');
+      const box = h('span', 'mpe-tex');
       renderMath(box, previewOf(item), false);
       btn.appendChild(box);
       fitPreview(box);
@@ -694,20 +2267,36 @@ class MathEditorModal extends Modal {
     btn.addEventListener('mousedown', (e) => e.preventDefault());
     btn.addEventListener('click', (e) => {
       e.preventDefault();
-      this.insertTemplate(item.t);
+      this.insertFromPalette(item);
     });
     return btn;
   }
 
-  renderMatrixPanel() {
-    const wrap = h('div', 'mt-matrix-panel');
+  insertFromPalette(item) {
+    if (!item) return;
+    if (this.mode === 'source') {
+      const chunk = item.g || String(item.t || '').replace(/@/g, '');
+      const start = this.ta.selectionStart;
+      const end = this.ta.selectionEnd;
+      this.ta.setRangeText(chunk, start, end, 'end');
+      this.ta.focus();
+      this.refreshStrip();
+      this.schedulePreview();
+      return;
+    }
+    if (item.g) this.canvas.insertGlyph(item.g);
+    else this.canvas.insertTemplate(item.t);
+  }
 
-    wrap.appendChild(h('div', 'mt-section-label', '括号样式'));
-    const styleRow = h('div', 'mt-styles');
+  renderMatrixPanel() {
+    const wrap = h('div', 'mpe-matrix-panel');
+
+    wrap.appendChild(h('div', 'mpe-section-label', '括号样式'));
+    const styleRow = h('div', 'mpe-styles');
     const styles = [['paren', '( )'], ['brack', '[ ]'], ['vert', '| |'], ['plain', '无括号']];
     const self = this;
     styles.forEach(function (pair) {
-      const b = h('button', 'mt-style-btn' + (self.matrixStyle === pair[0] ? ' is-active' : ''), pair[1]);
+      const b = h('button', 'mpe-style-btn' + (self.matrixStyle === pair[0] ? ' is-active' : ''), pair[1]);
       b.type = 'button';
       b.addEventListener('click', function () {
         self.matrixStyle = pair[0];
@@ -717,12 +2306,12 @@ class MathEditorModal extends Modal {
     });
     wrap.appendChild(styleRow);
 
-    wrap.appendChild(h('div', 'mt-section-label', '选择尺寸（行 × 列），插入后按 Tab 依次填格'));
-    const grid = h('div', 'mt-mgrid');
+    wrap.appendChild(h('div', 'mpe-section-label', '选择尺寸（行 × 列），插入后点击单元格填写'));
+    const grid = h('div', 'mpe-mgrid');
     for (let r = 1; r <= 5; r++) {
       for (let c = 1; c <= 5; c++) {
         (function (rr, cc) {
-          const b = h('button', 'mt-mcell', rr + '×' + cc);
+          const b = h('button', 'mpe-mcell', rr + '×' + cc);
           b.type = 'button';
           b.title = rr + ' 行 × ' + cc + ' 列';
           b.addEventListener('mousedown', (e) => e.preventDefault());
@@ -735,8 +2324,8 @@ class MathEditorModal extends Modal {
     }
     wrap.appendChild(grid);
 
-    wrap.appendChild(h('div', 'mt-section-label', '常用矩阵'));
-    const quick = h('div', 'mt-quick');
+    wrap.appendChild(h('div', 'mpe-section-label', '常用矩阵'));
+    const quick = h('div', 'mpe-quick');
     const presets = [
       ['单位矩阵', '\\begin{pmatrix} 1 & 0 \\\\ 0 & 1 \\end{pmatrix}'],
       ['对角矩阵', '\\begin{pmatrix} {} & {} & {} \\\\ {} & {} & {} \\\\ {} & {} & {} \\end{pmatrix}'],
@@ -744,7 +2333,7 @@ class MathEditorModal extends Modal {
       ['增广矩阵', '\\left(\\begin{array}{cc|c} {} & {} & {} \\\\ {} & {} & {} \\end{array}\\right)']
     ];
     presets.forEach(function (pair) {
-      const b = h('button', 'mt-quick-btn', pair[0]);
+      const b = h('button', 'mpe-quick-btn', pair[0]);
       b.type = 'button';
       b.addEventListener('mousedown', (e) => e.preventDefault());
       b.addEventListener('click', function () { self.insertTemplate(pair[1]); });
@@ -755,27 +2344,41 @@ class MathEditorModal extends Modal {
     this.gridEl.appendChild(wrap);
   }
 
+  insertTemplate(tex) {
+    if (this.mode === 'source') {
+      const chunk = String(tex || '').replace(/@/g, '');
+      const start = this.ta.selectionStart;
+      const end = this.ta.selectionEnd;
+      this.ta.setRangeText(chunk, start, end, 'end');
+      this.ta.focus();
+      this.refreshStrip();
+      this.schedulePreview();
+      return;
+    }
+    this.canvas.insertTemplate(tex);
+  }
+
   renderFavPanel() {
     const favs = (this.plugin.settings.favorites || []);
     if (!favs.length) {
-      this.gridEl.appendChild(h('div', 'mt-empty', '还没有收藏。编辑公式后点击左下角“☆ 收藏”即可保存。'));
+      this.gridEl.appendChild(h('div', 'mpe-empty', '还没有收藏。编辑公式后点击左下角“☆ 收藏”即可保存。'));
       return;
     }
     const self = this;
-    const grid = h('div', 'mt-grid mt-grid-wide');
+    const grid = h('div', 'mpe-grid mpe-grid-wide');
     favs.forEach(function (tex) {
-      const cell = h('div', 'mt-fav-cell');
-      const btn = h('button', 'mt-sym mt-sym-wide');
+      const cell = h('div', 'mpe-fav-cell');
+      const btn = h('button', 'mpe-sym mpe-sym-wide');
       btn.type = 'button';
       btn.title = tex;
-      const box = h('span', 'mt-tex');
+      const box = h('span', 'mpe-tex');
       renderMath(box, tex, false);
       btn.appendChild(box);
       fitPreview(box);
       btn.addEventListener('mousedown', (e) => e.preventDefault());
       btn.addEventListener('click', () => self.insertTemplate(tex));
 
-      const del = h('span', 'mt-fav-del', '×');
+      const del = h('span', 'mpe-fav-del', '×');
       del.title = '移除收藏';
       del.addEventListener('click', function (e) {
         e.stopPropagation();
@@ -793,16 +2396,16 @@ class MathEditorModal extends Modal {
   renderRecentPanel() {
     const list = (this.plugin.settings.history || []);
     if (!list.length) {
-      this.gridEl.appendChild(h('div', 'mt-empty', '暂无记录。插入过的公式会自动出现在这里。'));
+      this.gridEl.appendChild(h('div', 'mpe-empty', '暂无记录。插入过的公式会自动出现在这里。'));
       return;
     }
     const self = this;
-    const wrap = h('div', 'mt-recent');
+    const wrap = h('div', 'mpe-recent');
     list.forEach(function (tex) {
-      const btn = h('button', 'mt-sym mt-sym-wide');
+      const btn = h('button', 'mpe-sym mpe-sym-wide');
       btn.type = 'button';
       btn.title = tex;
-      const box = h('span', 'mt-tex');
+      const box = h('span', 'mpe-tex');
       renderMath(box, tex, false);
       btn.appendChild(box);
       fitPreview(box);
@@ -813,226 +2416,46 @@ class MathEditorModal extends Modal {
     this.gridEl.appendChild(wrap);
   }
 
-  /* ------------------------------ editor ------------------------------ */
-
-  buildEditor(parent) {
-    const col = h('div', 'mt-editor');
-    const self = this;
-
-    const pvWrap = h('div', 'mt-preview-wrap');
-    const pvHead = h('div', 'mt-preview-head');
-    pvHead.appendChild(h('span', 'mt-label', '实时预览'));
-    this.errEl = h('span', 'mt-error', '');
-    pvHead.appendChild(this.errEl);
-    pvWrap.appendChild(pvHead);
-
-    this.previewEl = h('div', 'mt-preview');
-    pvWrap.appendChild(this.previewEl);
-    col.appendChild(pvWrap);
-
-    const srcWrap = h('div', 'mt-source');
-    const srcHead = h('div', 'mt-preview-head');
-    srcHead.appendChild(h('span', 'mt-label', 'LaTeX 源码'));
-    this.countEl = h('span', 'mt-count', '0');
-    srcHead.appendChild(this.countEl);
-    srcWrap.appendChild(srcHead);
-
-    this.ta = document.createElement('textarea');
-    this.ta.className = 'mt-input';
-    this.ta.spellcheck = false;
-    this.ta.setAttribute('wrap', 'soft');
-    this.ta.setAttribute('autocomplete', 'off');
-    this.ta.setAttribute('autocapitalize', 'off');
-    srcWrap.appendChild(this.ta);
-    col.appendChild(srcWrap);
-
-    const hint = h('div', 'mt-hint', 'Tab 下一个空位 · Shift+Tab 上一个 · Ctrl/⌘+Enter 插入 · Esc 取消');
-    col.appendChild(hint);
-
-    parent.appendChild(col);
-
-    this.ta.addEventListener('input', () => this.updatePreview());
-    this.ta.addEventListener('keyup', () => this.updatePreview());
-
-    this.ta.addEventListener('keydown', function (e) {
-      if (e.key === 'Tab') {
-        e.preventDefault();
-        self.jumpSlot(e.shiftKey ? -1 : 1);
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && (e.key === 'Enter' || e.keyCode === 13)) {
-        e.preventDefault();
-        self.commit();
-        return;
-      }
-    });
-
-    this.ta.addEventListener('paste', function (ev) {
-      if (!self.plugin.settings.autoCleanPaste) return;
-      const data = ev.clipboardData || window.clipboardData;
-      if (!data) return;
-      const raw = data.getData('text');
-      if (!raw) return;
-      if (!/\$|\\[a-zA-Z]|\\begin/.test(raw)) return;
-      const cleaned = cleanLatex(raw);
-      if (!cleaned || cleaned === raw) return;
-      ev.preventDefault();
-      self.replaceRange(cleaned, self.ta.selectionStart, self.ta.selectionEnd);
-      self.updatePreview();
-    });
-  }
-
-  updatePreview() {
-    if (this._previewTimer) {
-      window.clearTimeout(this._previewTimer);
-      this._previewTimer = 0;
-    }
-    const self = this;
-    this._previewTimer = window.setTimeout(function () {
-      self._previewTimer = 0;
-      self.renderPreviewNow();
-    }, 90);
-  }
-
-  renderPreviewNow() {
-    if (!this.previewEl || !this.ta) return;
-    const val = this.ta.value;
-    if (this.countEl) this.countEl.textContent = String(val.length);
-    clear(this.previewEl);
-
-    const trimmed = val.trim();
-    if (!trimmed) {
-      this.previewEl.appendChild(h('div', 'mt-placeholder', '在下方输入 LaTeX，或从左侧面板点选模板'));
-      if (this.errEl) {
-        this.errEl.textContent = '';
-        this.errEl.classList.remove('is-error');
-      }
-      return;
-    }
-
-    const res = renderMath(this.previewEl, trimmed, true);
-    if (this.errEl) {
-      this.errEl.textContent = res.ok ? '' : '⚠ ' + res.error;
-      this.errEl.classList.toggle('is-error', !res.ok);
-    }
-  }
-
-  replaceRange(text, start, end) {
-    const ta = this.ta;
-    ta.focus();
-    try { ta.setSelectionRange(start, end); } catch (e) { /* ignore */ }
-    let ok = false;
-    try {
-      ok = document.execCommand('insertText', false, text);
-    } catch (e) {
-      ok = false;
-    }
-    if (!ok) {
-      ta.setRangeText(text, start, end, 'end');
-    }
-  }
-
-  insertTemplate(tpl) {
-    if (!tpl) return;
-    const ta = this.ta;
-    const start = ta.selectionStart;
-    const end = ta.selectionEnd;
-    const sel = ta.value.slice(start, end);
-
-    let out;
-    let caret;
-    let selLen = 0;
-
-    const at = tpl.indexOf('@');
-    if (at >= 0) {
-      out = tpl.slice(0, at) + sel + tpl.slice(at + 1);
-      caret = start + at;
-      selLen = sel.length;
-    } else {
-      const slot = findSlotIndex(tpl);
-      if (slot >= 0) {
-        out = tpl.slice(0, slot) + sel + tpl.slice(slot);
-        caret = start + slot;
-        selLen = sel.length;
-      } else {
-        out = tpl;
-        caret = start + tpl.length;
-      }
-    }
-
-    this.replaceRange(out, start, end);
-    try { ta.setSelectionRange(caret, caret + selLen); } catch (e) { /* ignore */ }
-    ta.focus();
-    this.renderPreviewNow();
-  }
-
-  jumpSlot(dir) {
-    const ta = this.ta;
-    const v = ta.value;
-    const pos = dir > 0 ? ta.selectionEnd : ta.selectionStart;
-    const re = /\{\s*\}/g;
-
-    if (dir > 0) {
-      re.lastIndex = pos;
-      const m = re.exec(v);
-      if (m) {
-        const p = m.index + 1;
-        ta.setSelectionRange(p, p);
-      }
-      return;
-    }
-
-    let last = null;
-    let m;
-    re.lastIndex = 0;
-    while ((m = re.exec(v))) {
-      if (m.index + 1 >= pos) break;
-      last = m;
-    }
-    if (last) {
-      const p = last.index + 1;
-      ta.setSelectionRange(p, p);
-    }
-  }
-
   /* ------------------------------ footer ------------------------------ */
 
   buildFooter(parent) {
-    const foot = h('div', 'mt-footer');
-    const left = h('div', 'mt-foot-left');
+    const foot = h('div', 'mpe-footer');
+    const left = h('div', 'mpe-foot-left');
 
-    this.favBtn = h('button', 'mt-btn', this.isFavorite() ? '★ 已收藏' : '☆ 收藏');
+    this.favBtn = h('button', 'mpe-btn', this.isFavorite() ? '★ 已收藏' : '☆ 收藏');
     this.favBtn.type = 'button';
     this.favBtn.addEventListener('click', () => this.toggleFavorite());
 
-    const tidy = h('button', 'mt-btn', '整理');
-    tidy.type = 'button';
-    tidy.title = '清洗 LaTeX：去掉 $ 包裹、\\begin{equation}、\\label 等冗余标记';
-    tidy.addEventListener('click', () => {
+    this.tidyBtn = h('button', 'mpe-btn', '整理');
+    this.tidyBtn.type = 'button';
+    this.tidyBtn.title = '清洗 LaTeX：去掉包裹符号、编号环境、\\label 等冗余标记';
+    this.tidyBtn.addEventListener('click', () => {
       this.ta.value = cleanLatex(this.ta.value);
-      this.renderPreviewNow();
+      this.refreshStrip();
+      this.schedulePreview();
       this.ta.focus();
     });
 
-    const clr = h('button', 'mt-btn', '清空');
+    const clr = h('button', 'mpe-btn', '清空');
     clr.type = 'button';
     clr.addEventListener('click', () => {
+      this.canvas.setLatex('');
       this.ta.value = '';
-      this.renderPreviewNow();
-      this.ta.focus();
+      this.refreshStrip();
+      if (this.mode === 'visual') this.canvas.focusEnd();
     });
 
     left.appendChild(this.favBtn);
-    left.appendChild(tidy);
+    left.appendChild(this.tidyBtn);
     left.appendChild(clr);
     foot.appendChild(left);
 
-    const right = h('div', 'mt-foot-right');
-    const cancel = h('button', 'mt-btn', '取消');
+    const right = h('div', 'mpe-foot-right');
+    const cancel = h('button', 'mpe-btn', '取消');
     cancel.type = 'button';
     cancel.addEventListener('click', () => this.close());
 
-    const ok = h('button', 'mt-btn mod-cta', this.ctx.range ? '更新公式' : '插入公式');
+    const ok = h('button', 'mpe-btn mod-cta', this.ctx.range ? '更新公式' : '插入公式');
     ok.type = 'button';
     ok.addEventListener('click', () => this.commit());
 
@@ -1044,12 +2467,12 @@ class MathEditorModal extends Modal {
   }
 
   isFavorite() {
-    const tex = (this.ta ? this.ta.value : (this.ctx.latex || '')).trim();
+    const tex = (this.mode === 'visual' ? this.canvas.getLatex() : (this.ta ? this.ta.value : '')).trim();
     return !!(tex && (this.plugin.settings.favorites || []).indexOf(tex) >= 0);
   }
 
   async toggleFavorite() {
-    const tex = this.ta.value.trim();
+    const tex = this.getLatex();
     if (!tex) { new Notice('公式为空，无法收藏'); return; }
     const added = await this.plugin.toggleFavorite(tex);
     this.favBtn.textContent = added ? '★ 已收藏' : '☆ 收藏';
@@ -1060,7 +2483,7 @@ class MathEditorModal extends Modal {
   /* ------------------------------ commit ------------------------------ */
 
   commit() {
-    const latex = this.ta.value.trim();
+    const latex = this.getLatex();
     if (!latex) { new Notice('公式为空'); return; }
 
     const ctx = this.ctx || {};
@@ -1161,7 +2584,7 @@ class MathPaletteSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('粘贴时自动清洗 LaTeX')
-      .setDesc('从网页、论文或 Markdown 复制公式时，自动去掉 $…$、\\begin{equation}、\\label{}、\\displaystyle 等冗余标记，并转换为 Obsidian 可渲染的形式。')
+      .setDesc('从网页、论文或 Markdown 复制公式时，自动去掉 $…$、\\begin{equation}、\\label{}、\\displaystyle 等冗余标记。')
       .addToggle((t) => t
         .setValue(this.plugin.settings.autoCleanPaste)
         .onChange(async (v) => {
@@ -1190,11 +2613,12 @@ class MathPaletteSettingTab extends PluginSettingTab {
       }));
 
     containerEl.appendChild(h('h3', '', '快捷键'));
-    const ul = h('ul', 'mt-settings-hint');
+    const ul = h('ul', 'mpe-settings-hint');
     ul.appendChild(h('li', '', 'Ctrl/⌘ + Shift + M：打开公式编辑器'));
     ul.appendChild(h('li', '', '编辑器内 Ctrl/⌘ + Enter：插入公式'));
-    ul.appendChild(h('li', '', '编辑器内 Tab / Shift + Tab：跳到下一个 / 上一个空位'));
-    ul.appendChild(h('li', '', '命令面板还提供“编辑光标处的公式”“将所选内容包裹为行内/独立公式”'));
+    ul.appendChild(h('li', '', 'Tab / Shift + Tab：跳到下一个 / 上一个输入位'));
+    ul.appendChild(h('li', '', '输入 ^ 或 _：为左侧内容生成上标 / 下标'));
+    ul.appendChild(h('li', '', '空格位内按 Backspace：删除该结构'));
     containerEl.appendChild(ul);
   }
 }
@@ -1213,11 +2637,11 @@ const DEFAULT_SETTINGS = {
 
 class MathPalettePlugin extends Plugin {
   async onload() {
+    buildMaps();
     await this.loadSettings();
 
     this.floatEl = null;
     this._floatTimer = 0;
-    this._lastSpanKey = '';
 
     this.addSettingTab(new MathPaletteSettingTab(this.app, this));
 
@@ -1267,8 +2691,6 @@ class MathPalettePlugin extends Plugin {
     this.floatEl = null;
   }
 
-  /* ------------------------------ settings ---------------------------- */
-
   async loadSettings() {
     const data = (await this.loadData()) || {};
     this.settings = Object.assign({}, DEFAULT_SETTINGS, data);
@@ -1310,8 +2732,6 @@ class MathPalettePlugin extends Plugin {
     await this.saveSettings();
   }
 
-  /* ------------------------------ helpers ----------------------------- */
-
   activeEditor() {
     const view = this.app.workspace.getActiveViewOfType(MarkdownView);
     return view ? view.editor : null;
@@ -1341,8 +2761,6 @@ class MathPalettePlugin extends Plugin {
     };
   }
 
-  /* ------------------------------ commands ---------------------------- */
-
   openEditor(forceDisplay) {
     const editor = this.activeEditor();
     const ctx = { editor: editor || null };
@@ -1358,7 +2776,6 @@ class MathPalettePlugin extends Plugin {
         used = true;
       }
 
-      // 有选中内容时，直接以选中内容作为公式初值（可把普通文本转成公式）
       if (!used && typeof editor.somethingSelected === 'function' && editor.somethingSelected()) {
         let raw = '';
         try { raw = editor.getSelection(); } catch (e) { raw = ''; }
@@ -1412,11 +2829,9 @@ class MathPalettePlugin extends Plugin {
     editor.replaceRange(snip, from, to);
   }
 
-  /* ------------------------------ floating ---------------------------- */
-
   ensureFloat() {
     if (this.floatEl) return this.floatEl;
-    const el = h('button', 'mt-float-btn', '∑');
+    const el = h('button', 'mpe-float-btn', '∑');
     el.type = 'button';
     el.title = '编辑此公式（Math Palette）';
     el.addEventListener('mousedown', (e) => e.preventDefault());
@@ -1445,8 +2860,6 @@ class MathPalettePlugin extends Plugin {
   }
 
   maybeShowFloat() {
-    if (!this.pluginVisible()) return;
-
     if (!this.settings.floatingButton) { this.hideFloat(); return; }
     if (document.querySelector('.math-palette-modal')) { this.hideFloat(); return; }
 
@@ -1462,8 +2875,7 @@ class MathPalettePlugin extends Plugin {
     if (!span || !span.inner.trim()) { this.hideFloat(); return; }
 
     let rect = null;
-    try { rect = caretRect(editor, editor.posToOffset(editor.getCursor())); } catch (e) { rect = null; }
-
+    try { rect = caretRect(editor); } catch (e) { rect = null; }
     if (!rect) { this.hideFloat(); return; }
 
     const el = this.ensureFloat();
@@ -1471,10 +2883,31 @@ class MathPalettePlugin extends Plugin {
     el.style.top = Math.max(4, rect.top - 6) + 'px';
     el.classList.add('is-visible');
   }
+}
 
-  pluginVisible() {
-    return !!this.app.workspace.getActiveViewOfType(MarkdownView);
-  }
+/** 取光标在视口中的位置，用于浮动按钮定位 */
+function caretRect(editor) {
+  try {
+    const cm = editor.cm;
+    if (cm && typeof cm.coordsAtPos === 'function') {
+      const r = cm.coordsAtPos(editor.posToOffset(editor.getCursor()));
+      if (r) return r;
+    }
+  } catch (e) { /* ignore */ }
+
+  try {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0) {
+      const range = sel.getRangeAt(0).cloneRange();
+      range.collapse(false);
+      const rects = range.getClientRects();
+      if (rects && rects.length) return rects[rects.length - 1];
+      const r = range.getBoundingClientRect();
+      if (r && (r.width || r.height || r.top)) return r;
+    }
+  } catch (e) { /* ignore */ }
+
+  return null;
 }
 
 module.exports = MathPalettePlugin;
