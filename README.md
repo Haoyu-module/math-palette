@@ -28,6 +28,8 @@ No LaTeX source needed. A source mode is still one click away when you want it.
 | **Top editor / bottom palette** | A large editing canvas on top, symbol and template shelves underneath |
 | **Six palettes** | Common, Greek, Operators, Structures, Matrices, Arrows — plus Favorites and Recent |
 | **Slot navigation** | `Tab` / `Shift+Tab` move between empty boxes in reading order |
+| **Live preview** | A permanent preview under the canvas renders the exact MathJax output and flags syntax errors |
+| **Leave a script** | Space, `=` or a closing bracket inside a sub/superscript moves back out; `Esc` also works |
 | **Keyboard shapes** | `^` and `_` create scripts; `Backspace` in an empty box removes the structure |
 | **Edit in place** | Cursor inside `$…$`? A floating `∑` button loads that formula into the visual editor |
 | **Matrix builder** | 1×1 – 5×5 size picker, four delimiter styles, common presets |
@@ -65,6 +67,7 @@ Add this repository's URL as a beta plugin via [BRAT](https://github.com/TfTHack
 | Open the equation editor | `Ctrl/⌘ + Shift + M` |
 | Insert the formula | `Ctrl/⌘ + Enter` |
 | Next / previous empty box | `Tab` / `Shift + Tab` |
+| Leave a script | `Space` (not inserted), `=`, `)`, `Esc` |
 | Superscript / subscript | type `^` / `_` |
 | Remove the focused structure | `Backspace` in an empty box |
 | Cancel | `Esc` |

@@ -22,6 +22,13 @@
   border-radius: 18px;
 }
 
+.math-palette-modal,
+.math-palette-modal *,
+.math-palette-modal *::before,
+.math-palette-modal *::after {
+  box-sizing: border-box;
+}
+
 .math-palette-modal .modal-close-button {
   top: 12px;
   right: 12px;
@@ -142,7 +149,7 @@
 /* -------------------------------- 编辑区 --------------------------------- */
 
 .mpe-editor {
-  flex: 0 0 46%;
+  flex: 0 0 50%;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -178,10 +185,10 @@
   flex-direction: column;
   justify-content: center;
   flex: 1 1 auto;
-  min-height: 150px;
+  min-height: 96px;
   max-height: none;
   overflow: auto;
-  padding: 16px 18px;
+  padding: 12px 16px;
   border: 1px solid var(--background-modifier-border);
   border-radius: 14px;
   background: var(--background-primary);
@@ -280,13 +287,79 @@
   border-color: var(--interactive-accent);
 }
 
+/* -------------------------------- 实时预览 -------------------------------- */
+
+.mpe-live {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 10px 7px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 12px;
+  background: var(--background-primary);
+}
+
+.mpe-live-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.mpe-live-title {
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--text-faint);
+  text-transform: uppercase;
+}
+
+.mpe-live-badge {
+  font-size: 10px;
+  line-height: 1.6;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--background-secondary);
+  color: var(--text-faint);
+}
+
+.mpe-live-body {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
+  max-height: 66px;
+  overflow: auto;
+  padding: 2px 4px;
+  font-size: 1em;
+  color: var(--text-normal);
+}
+
+.mpe-live-body mjx-container {
+  margin: 0 !important;
+  max-width: 100%;
+}
+
+.mpe-live-empty {
+  font-size: 11.5px;
+  color: var(--text-faint);
+}
+
+.mpe-live.is-error {
+  border-color: var(--text-error);
+}
+
+.mpe-live.is-error .mpe-live-badge {
+  background: rgba(255, 90, 90, 0.14);
+  color: var(--text-error);
+}
+
 /* --------------------------------- 画布 ---------------------------------- */
 
 .mp-canvas {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  min-height: 120px;
+  min-height: 76px;
   font-family: "Cambria Math", "Latin Modern Math", "STIX Two Math", "Times New Roman", serif;
   font-size: 22px;
   line-height: 1.7;
@@ -305,29 +378,47 @@
 .mp-txt {
   min-width: 10px;
   padding: 2px 1px;
-  border-radius: 6px;
+  border-radius: 5px;
   outline: none;
   white-space: pre;
+  line-height: 1.25;
   caret-color: var(--interactive-accent);
 }
 
 .mp-txt:focus {
-  background: rgba(var(--interactive-accent-rgb, 108, 92, 231), 0.10);
-  box-shadow: 0 0 0 2px rgba(var(--interactive-accent-rgb, 108, 92, 231), 0.22);
+  background: rgba(var(--interactive-accent-rgb, 108, 92, 231), 0.12);
+  box-shadow: inset 0 0 0 1.5px rgba(var(--interactive-accent-rgb, 108, 92, 231), 0.55);
+}
+
+.mp-canvas.is-empty > .mp-row > .mp-txt:focus {
+  background: transparent;
+  box-shadow: none;
 }
 
 .mp-txt.is-empty::before {
-  content: attr(data-ph);
-  color: var(--text-faint);
-  font-family: var(--font-ui);
-  font-size: 0.55em;
-  line-height: 1;
-  letter-spacing: 0.02em;
+  content: "";
+  display: inline-block;
+  width: 12px;
+  height: 0.8em;
+  border-radius: 4px;
+  background: var(--background-modifier-border);
+  opacity: 0.55;
+  vertical-align: middle;
   pointer-events: none;
 }
 
 .mp-canvas > .mp-row > .mp-txt.is-empty::before {
+  content: attr(data-ph);
+  width: auto;
+  height: auto;
+  background: none;
+  border-radius: 0;
+  opacity: 1;
+  color: var(--text-faint);
+  font-family: var(--font-ui);
   font-size: 0.58em;
+  line-height: 1;
+  letter-spacing: 0.02em;
 }
 
 .mp-group {
@@ -437,9 +528,10 @@
 }
 
 .mp-scripts .mp-txt.is-empty::before {
-  content: "□";
-  font-size: 0.8em;
-  opacity: 0.65;
+  content: "";
+  width: 8px;
+  height: 0.78em;
+  opacity: 0.45;
 }
 
 /* 大运算符 */
@@ -479,9 +571,10 @@
 }
 
 .mp-lim .mp-txt.is-empty::before {
-  content: "□";
-  font-size: 0.9em;
-  opacity: 0.65;
+  content: "";
+  width: 10px;
+  height: 0.8em;
+  opacity: 0.45;
 }
 
 .mp-scripts-side {

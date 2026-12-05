@@ -160,6 +160,18 @@ function newTxt(text) {
   return { t: 'txt', id: _nodeId++, text: text || '' };
 }
 
+/**
+ * 构造上下标节点。
+ * base 统一包装为 row：若直接把 txt 挂在 base 上，渲染时该 txt 会被登记到
+ * 外层行，导致「在下标里再按 _」改到错误的行、生成双重下标。
+ */
+function makeScript(base, sup, sub) {
+  let b = base;
+  if (b && b.t !== 'row') b = { t: 'row', id: _nodeId++, items: [b] };
+  if (!b) b = newRow();
+  return { t: 'script', id: _nodeId++, base: b, sup: sup || null, sub: sub || null };
+}
+
 function rowHasContent(row) {
   for (let i = 0; i < row.items.length; i++) {
     const it = row.items[i];
@@ -467,7 +479,7 @@ function parseLatex(src) {
         else row.items.push(newLocalTxt(head));
         base = newLocalTxt(tail);
       }
-      row.items.push({ t: 'script', id: _nodeId++, base: base, sup: sup, sub: sub });
+      row.items.push(makeScript(base, sup, sub));
       return;
     }
 
@@ -762,7 +774,12 @@ function texDelim(d) {
 function rowToLatex(row) {
   if (!row || !row.items) return '';
   let out = '';
-  for (let i = 0; i < row.items.length; i++) out += nodeToLatex(row.items[i]);
+  for (let i = 0; i < row.items.length; i++) {
+    const piece = nodeToLatex(row.items[i]);
+    // 控制词后面紧跟字母时必须留空格，否则 \sin + x 会拼成 \sinx
+    if (out && /\\[a-zA-Z]+$/.test(out) && /^[a-zA-Z]/.test(piece)) out += ' ';
+    out += piece;
+  }
   return out;
 }
 
@@ -1593,8 +1610,36 @@ class MathCanvas {
     const id = Number(t.getAttribute('data-node'));
     const info = this.ctx.txtIndex.get(id);
     if (!info) return;
-    let text = t.textContent || '';
-    text = text.replace(/[\r\n]+/g, ' ');
+
+    let text = (t.textContent || '').replace(/[\r\n]+/g, ' ');
+
+    // 结构字符兜底：中文输入法、手写、语音、拖入文本等路径可能绕过 keydown，
+    // 把 _ / ^ 直接塞进文本节点。若不处理，序列化会得到 Z\_ 这类非法写法，
+    // 而且后续输入会全部落进同一个文本节点。这里剥离并就地转换为上下标。
+    const mark = Math.max(text.lastIndexOf('_'), text.lastIndexOf('^'));
+    if (mark >= 0 && !info.isText) {
+      const ch = text.charAt(mark);
+      let cleaned = '';
+      let off = 0;
+      for (let i = 0; i < text.length; i++) {
+        const c = text.charAt(i);
+        if (c === '_' || c === '^') {
+          if (i === mark) off = cleaned.length;
+          continue;
+        }
+        cleaned += c;
+      }
+      info.node.text = cleaned;
+      t.textContent = cleaned;
+      t.classList.toggle('is-empty', !cleaned);
+      this.el.classList.toggle('is-empty', !rowHasContent(this.root));
+      this.emit();
+      this.createScript(ch === '_' ? 'sub' : 'sup', {
+        row: info.row, node: info.node, el: t, off: off
+      });
+      return;
+    }
+
     info.node.text = text;
     t.classList.toggle('is-empty', !text);
     this.el.classList.toggle('is-empty', !rowHasContent(this.root));
@@ -1745,6 +1790,30 @@ class MathCanvas {
       return;
     }
 
+    // 在上标/下标里输入「空格 / = / 右括号」时自动跳出，
+    // 空格在数学里没有语义，用它可以最快离开嵌套结构。
+    if (e.key === ' ' || e.key === '=' || e.key === ')' || e.key === ']' || e.key === '}') {
+      if (this.autoExitScript(e.key)) {
+        e.preventDefault();
+        return;
+      }
+    }
+
+    if (e.key === 'Escape') {
+      const loc = this.locateCaret();
+      if (loc && this.scriptParentOf(loc.row)) {
+        e.preventDefault();
+        e.stopPropagation();
+        const target = this.exitParentRow(loc.row, '');
+        if (target) {
+          this.render();
+          this.focusNode(target.node, target.off);
+          this.emit();
+        }
+      }
+      return;
+    }
+
     if (e.key === 'Enter') {
       const el = this.activeTxtEl();
       const isText = el && el.classList.contains('mp-text');
@@ -1767,33 +1836,164 @@ class MathCanvas {
     }
   }
 
-  createScript(kind) {
-    const loc = this.locateCaret();
+  /** 若该行是某个 script 节点的上标/下标行，返回其父信息 */
+  scriptParentOf(row) {
+    if (!row) return null;
+    const p = findParentNode(this.root, row);
+    if (!p || !p.node || p.node.t !== 'script') return null;
+    if (p.node.sub !== row && p.node.sup !== row) return null;
+    return p;
+  }
+
+  /** 该行是否是某个上下标的基座 */
+  baseParentOf(row) {
+    if (!row) return null;
+    const p = findParentNode(this.root, row);
+    if (!p || !p.node || p.node.t !== 'script') return null;
+    return p.node.base === row ? p : null;
+  }
+
+  /** 跳到 script 之后的位置，返回可聚焦的文本节点 */
+  exitParentRow(row, ch) {
+    const p = this.scriptParentOf(row);
+    if (!p) return null;
+    const items = p.row.items;
+    let next = items[p.index + 1];
+    if (!next || next.t !== 'txt') {
+      next = newTxt('');
+      items.splice(p.index + 1, 0, next);
+    }
+    if (ch) next.text = ch + (next.text || '');
+    return { row: p.row, node: next, off: ch ? 1 : 0 };
+  }
+
+  createScript(kind, override) {
+    const loc = override || this.locateCaret();
     if (!loc || !loc.row) return;
 
-    const text = loc.node ? (loc.node.text || '') : '';
-    const before = text.slice(0, loc.off);
-    const after = text.slice(loc.off);
-    const base = newTxt(before);
-    const scriptRow = newRow();
-    const script = {
-      t: 'script',
-      id: _nodeId++,
-      base: base,
-      sup: kind === 'sup' ? scriptRow : null,
-      sub: kind === 'sub' ? scriptRow : null
-    };
+    // 已经处在上标/下标里：不再嵌套（LaTeX 也不允许），转为另一侧；
+    // 这正是「输入 a_b_c 后整段被吞进下标」的根因。
+    let inside = this.scriptParentOf(loc.row);
 
-    const idx = loc.row.items.indexOf(loc.node);
-    const repl = [script];
-    if (after) repl.push(newTxt(after));
-    if (idx >= 0) loc.row.items.splice(idx, 1, ...repl);
-    else loc.row.items.push(...repl);
+    // 光标停在基座末尾（如 Z_{in} 的 Z 后面）时，同样不应再套一层
+    if (!inside) {
+      const bp = this.baseParentOf(loc.row);
+      if (bp) {
+        const atEnd = !loc.node
+          || (loc.off === (loc.node.text || '').length
+              && loc.row.items.indexOf(loc.node) === loc.row.items.length - 1);
+        if (atEnd) inside = bp;
+      }
+    }
+
+    if (inside) {
+      // 在下标里按 _ 应去上标槽；反之亦然。绝不能覆盖已有的另一侧。
+      const otherKey = kind === 'sub' ? 'sup' : 'sub';
+      const other = inside.node[otherKey];
+      if (other) { this.focusRow(other); return; }
+      const made = newRow();
+      inside.node[otherKey] = made;
+      normalizeRows(this.root);
+      this.render();
+      this.focusRow(made);
+      this.emit();
+      return;
+    }
+
+    const text = loc.node ? (loc.node.text || '') : '';
+    const off = typeof loc.off === 'number' ? Math.min(loc.off, text.length) : text.length;
+    const before = text.slice(0, off);
+    const after = text.slice(off);
+
+    // 基座只取光标左侧最后一个字符，符合 TeX 的绑定规则
+    const chars = Array.from(before);
+    let head = '';
+    let baseText = '';
+    if (chars.length) {
+      head = chars.slice(0, -1).join('');
+      baseText = chars.slice(-1).join('');
+    }
+
+    const items = loc.row.items;
+    const nodeIdx = loc.node ? items.indexOf(loc.node) : -1;
+
+    // 基座为空时向前借一个兄弟节点，例如点完分式直接按 _ 应挂到分式上
+    let adopt = null;
+    if (!baseText) {
+      for (let k = (nodeIdx >= 0 ? nodeIdx : items.length) - 1; k >= 0; k--) {
+        const prev = items[k];
+        if (prev.t === 'txt' && !(prev.text || '').length) continue;
+        adopt = prev;
+        break;
+      }
+    }
+
+    const scriptRow = newRow();
+    const script = makeScript(
+      adopt || newTxt(baseText),
+      kind === 'sup' ? scriptRow : null,
+      kind === 'sub' ? scriptRow : null
+    );
+
+    if (adopt) {
+      const adoptIdx = items.indexOf(adopt);
+      // 清掉基座与光标之间的空文本节点
+      let cut = adoptIdx + 1;
+      while (cut < items.length && items[cut] !== loc.node) cut++;
+      if (cut < items.length && !(items[cut].text || '').length) items.splice(cut, 1);
+      items.splice(items.indexOf(adopt), 1, script);
+    } else {
+      const repl = [];
+      if (head) repl.push(newTxt(head));
+      repl.push(script);
+      if (after) repl.push(newTxt(after));
+      if (nodeIdx >= 0) items.splice(nodeIdx, 1, ...repl);
+      else items.push(...repl);
+    }
 
     normalizeRows(this.root);
     this.render();
     this.focusRow(scriptRow);
     this.emit();
+  }
+
+  /** 光标在上下标末尾时，把字符写到父行，跳出嵌套 */
+  autoExitScript(ch) {
+    const loc = this.locateCaret();
+    if (!loc || !loc.row || !loc.el) return false;
+    if (!this.scriptParentOf(loc.row)) return false;
+
+    const len = loc.node ? (loc.node.text || '').length : 0;
+    if (typeof loc.off === 'number' && loc.off !== len) return false;
+    const idx = loc.row.items.indexOf(loc.node);
+    if (idx !== loc.row.items.length - 1) return false;
+
+    if (ch === ')' && this.rowBalance(loc.row, '(', ')') > 0) return false;
+    if (ch === ']' && this.rowBalance(loc.row, '[', ']') > 0) return false;
+    if (ch === '}' && this.rowBalance(loc.row, '{', '}') > 0) return false;
+
+    const target = this.exitParentRow(loc.row, ch === ' ' ? '' : ch);
+    if (!target) return false;
+
+    normalizeRows(this.root);
+    this.render();
+    this.focusNode(target.node, target.off);
+    this.emit();
+    return true;
+  }
+
+  rowBalance(row, open, close) {
+    let n = 0;
+    (row.items || []).forEach(function (it) {
+      if (it.t === 'delim' && it.open === open) { n++; return; }
+      if (it.t !== 'txt') return;
+      const str = it.text || '';
+      for (let i = 0; i < str.length; i++) {
+        if (str.charAt(i) === open) n++;
+        else if (str.charAt(i) === close) n--;
+      }
+    });
+    return n;
   }
 
   deleteParentOfActive() {
@@ -2002,6 +2202,7 @@ class MathEditorModal extends Modal {
   setDisplay(v) {
     this.display = !!v;
     this.refreshSeg();
+    this.schedulePreview();
   }
 
   /* ------------------------------ 编辑区 ------------------------------ */
@@ -2011,7 +2212,7 @@ class MathEditorModal extends Modal {
 
     const bar = h('div', 'mpe-editor-bar');
     bar.appendChild(h('span', 'mpe-label', '编辑区'));
-    this.editorHint = h('span', 'mpe-hint', '点击方框就地输入 · Tab 切换空位 · 输入 ^ / _ 生成上下标');
+    this.editorHint = h('span', 'mpe-hint', '点击方框输入 · 空格跳出下标 · Tab 切换空位 · ^ / _ 生成上下标');
     bar.appendChild(this.editorHint);
     wrap.appendChild(bar);
 
@@ -2082,6 +2283,19 @@ class MathEditorModal extends Modal {
     strip.appendChild(copy);
     wrap.appendChild(strip);
 
+    // 实时预览：按最终 MathJax 效果渲染，避免只看结构看不出错
+    const live = h('div', 'mpe-live');
+    this.liveEl = live;
+    const liveHead = h('div', 'mpe-live-head');
+    liveHead.appendChild(h('span', 'mpe-live-title', '渲染预览'));
+    this.liveBadge = h('span', 'mpe-live-badge', '实时');
+    liveHead.appendChild(this.liveBadge);
+    this.liveBody = h('div', 'mpe-live-body');
+    this.liveBody.setAttribute('data-role', 'live-preview');
+    live.appendChild(liveHead);
+    live.appendChild(this.liveBody);
+    wrap.appendChild(live);
+
     parent.appendChild(wrap);
   }
 
@@ -2105,7 +2319,7 @@ class MathEditorModal extends Modal {
     this.cardEl.classList.toggle('is-source', !visual);
     if (this.editorHint) {
       this.editorHint.textContent = visual
-        ? '点击方框就地输入 · Tab 切换空位 · 输入 ^ / _ 生成上下标'
+        ? '点击方框输入 · 空格跳出下标 · Tab 切换空位 · ^ / _ 生成上下标'
         : '直接书写 LaTeX · Ctrl/⌘ + Enter 插入';
     }
     if (this.tidyBtn) this.tidyBtn.classList.toggle('is-hidden', visual);
@@ -2133,6 +2347,44 @@ class MathEditorModal extends Modal {
       this.stripPreview.classList.toggle('is-visible', this.mode === 'source');
       if (this.mode === 'source') this.renderStripPreview(latex);
     }
+    this.schedulePreview();
+  }
+
+  /** 实时渲染最终公式；出错时给出可见反馈 */
+  renderLivePreview(latex) {
+    const box = this.liveBody;
+    if (!box || !this.liveEl) return;
+    clear(box);
+
+    const tex = String(latex || '').trim();
+    this.liveEl.classList.toggle('is-empty', !tex);
+    this.liveEl.classList.remove('is-error');
+
+    if (!tex) {
+      box.appendChild(h('span', 'mpe-live-empty', '公式会按最终效果显示在这里'));
+      if (this.liveBadge) this.liveBadge.textContent = '实时';
+      return;
+    }
+
+    try {
+      renderMath(box, tex, !!this.display);
+      if (typeof finishRenderMath === 'function') {
+        try { finishRenderMath(); } catch (e) { /* ignore */ }
+      }
+    } catch (e) {
+      this.liveEl.classList.add('is-error');
+      if (this.liveBadge) this.liveBadge.textContent = '渲染失败';
+      box.appendChild(h('span', 'mpe-live-empty', '公式语法有误'));
+      return;
+    }
+
+    const self = this;
+    window.setTimeout(function () {
+      if (!self.liveBody) return;
+      const err = self.liveBody.querySelector('mjx-container[data-mjx-error], mjx-merror, [data-mjx-error]');
+      self.liveEl.classList.toggle('is-error', !!err);
+      if (self.liveBadge) self.liveBadge.textContent = err ? '语法错误' : '实时';
+    }, 40);
   }
 
   renderStripPreview(latex) {
@@ -2148,8 +2400,10 @@ class MathEditorModal extends Modal {
     const self = this;
     this._previewTimer = window.setTimeout(function () {
       self._previewTimer = 0;
-      if (self.mode === 'source') self.renderStripPreview(self.getLatex());
-    }, 120);
+      const tex = self.getLatex();
+      self.renderLivePreview(tex);
+      if (self.mode === 'source') self.renderStripPreview(tex);
+    }, 100);
   }
 
   /* ------------------------------ 符号面板 ---------------------------- */
