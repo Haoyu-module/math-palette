@@ -508,30 +508,58 @@
   display: inline-flex;
   flex-direction: column;
   justify-content: center;
+  gap: 1px;
   font-size: 0.62em;
-  line-height: 1.16;
-  margin-left: 0;
+  line-height: 1.05;
+  margin-left: 1px;
 }
 
+/* 上下标槽位：像桌面公式编辑器一样画成小方框，边界一眼可见 */
 .mp-scripts .mp-sup,
 .mp-scripts .mp-sub {
   display: block;
+  min-height: 1.1em;
+  padding: 0 2px;
+  border-radius: 4px;
+  background: var(--background-secondary);
+  box-shadow: inset 0 0 0 1px var(--background-modifier-border);
 }
 
 .mp-scripts .mp-sup {
-  margin-bottom: 0.04em;
+  margin-bottom: 0.02em;
+}
+
+/* 尚未创建的对侧槽位不画实心框，只留内部占位提示 */
+.mp-scripts .mp-sup.is-empty,
+.mp-scripts .mp-sub.is-empty {
+  background: transparent;
+  box-shadow: none;
+}
+
+.mp-scripts .mp-sup:focus-within,
+.mp-scripts .mp-sub:focus-within {
+  background: rgba(var(--interactive-accent-rgb, 108, 92, 231), 0.14);
+  box-shadow: inset 0 0 0 1.5px rgba(var(--interactive-accent-rgb, 108, 92, 231), 0.65);
 }
 
 .mp-scripts .mp-txt {
   min-width: 6px;
-  padding: 0 1px;
+  padding: 0;
+  line-height: 1.08;
+  border-radius: 3px;
+}
+
+/* 槽位本身已高亮，内部文本框不再画第二层焦点环 */
+.mp-scripts .mp-txt:focus {
+  background: transparent;
+  box-shadow: none;
 }
 
 .mp-scripts .mp-txt.is-empty::before {
   content: "";
   width: 8px;
-  height: 0.78em;
-  opacity: 0.45;
+  height: 0.7em;
+  opacity: 0.4;
 }
 
 /* 大运算符 */

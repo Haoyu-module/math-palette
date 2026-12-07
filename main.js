@@ -1629,13 +1629,14 @@ class MathCanvas {
         }
         cleaned += c;
       }
-      info.node.text = cleaned;
-      t.textContent = cleaned;
-      t.classList.toggle('is-empty', !cleaned);
+      const tail = cleaned.slice(off);
+      info.node.text = cleaned.slice(0, off);
+      t.textContent = info.node.text;
+      t.classList.toggle('is-empty', !info.node.text);
       this.el.classList.toggle('is-empty', !rowHasContent(this.root));
       this.emit();
       this.createScript(ch === '_' ? 'sub' : 'sup', {
-        row: info.row, node: info.node, el: t, off: off
+        row: info.row, node: info.node, el: t, off: off, feed: tail
       });
       return;
     }
@@ -1824,14 +1825,54 @@ class MathCanvas {
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
       const el = this.activeTxtEl();
       if (!el) return;
+      const right = e.key === 'ArrowRight';
       const off = caretOffsetIn(el);
       const len = (el.textContent || '').length;
-      if (e.key === 'ArrowLeft' && off === 0) {
-        const prev = this.prevTxtEl(el);
-        if (prev) { e.preventDefault(); setCaretIn(prev, (prev.textContent || '').length); }
-      } else if (e.key === 'ArrowRight' && off === len) {
-        const next = this.nextTxtEl(el);
-        if (next) { e.preventDefault(); setCaretIn(next, 0); }
+      if (right ? off !== len : off !== 0) return;
+
+      const next = right ? this.nextTxtEl(el) : this.prevTxtEl(el);
+      if (next) {
+        e.preventDefault();
+        setCaretIn(next, right ? 0 : (next.textContent || '').length);
+        return;
+      }
+
+      // 已到行尾/行首：如果处在上标或下标里，就跳回外层
+      const loc = this.locateCaret();
+      if (!loc) return;
+      const target = right
+        ? this.exitParentRow(loc.row, '')
+        : this.exitParentRowBefore(loc.row);
+      if (target) {
+        e.preventDefault();
+        this.render();
+        this.focusNode(target.node, target.off);
+        this.emit();
+      }
+      return;
+    }
+
+    // 上下键在上标 / 下标之间切换，到顶/到底则跳出
+    if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      const loc = this.locateCaret();
+      if (!loc) return;
+      const p = this.scriptParentOf(loc.row);
+      if (!p) return;
+      const up = e.key === 'ArrowUp';
+      const sibling = up
+        ? (loc.row === p.node.sub ? p.node.sup : null)
+        : (loc.row === p.node.sup ? p.node.sub : null);
+      if (sibling) {
+        e.preventDefault();
+        this.focusRow(sibling);
+        return;
+      }
+      const out = this.exitParentRow(loc.row, '');
+      if (out) {
+        e.preventDefault();
+        this.render();
+        this.focusNode(out.node, out.off);
+        this.emit();
       }
     }
   }
@@ -1870,6 +1911,7 @@ class MathCanvas {
   createScript(kind, override) {
     const loc = override || this.locateCaret();
     if (!loc || !loc.row) return;
+    const feed = override && typeof override.feed === 'string' ? override.feed : '';
 
     // 已经处在上标/下标里：不再嵌套（LaTeX 也不允许），转为另一侧；
     // 这正是「输入 a_b_c 后整段被吞进下标」的根因。
@@ -1929,6 +1971,7 @@ class MathCanvas {
     }
 
     const scriptRow = newRow();
+    if (feed) scriptRow.items.push(newTxt(feed));
     const script = makeScript(
       adopt || newTxt(baseText),
       kind === 'sup' ? scriptRow : null,
@@ -1953,8 +1996,22 @@ class MathCanvas {
 
     normalizeRows(this.root);
     this.render();
-    this.focusRow(scriptRow);
+    if (feed) this.focusRowAtEnd(scriptRow);
+    else this.focusRow(scriptRow);
     this.emit();
+  }
+
+  /** 跳出到 script 之前的位置 */
+  exitParentRowBefore(row) {
+    const p = this.scriptParentOf(row);
+    if (!p) return null;
+    const items = p.row.items;
+    let prev = items[p.index - 1];
+    if (!prev || prev.t !== 'txt') {
+      prev = newTxt('');
+      items.splice(p.index, 0, prev);
+    }
+    return { row: p.row, node: prev, off: (prev.text || '').length };
   }
 
   /** 光标在上下标末尾时，把字符写到父行，跳出嵌套 */
@@ -2059,6 +2116,15 @@ class MathCanvas {
     if (txt) setCaretIn(txt, (txt.textContent || '').length);
   }
 
+  focusRowAtEnd(row) {
+    if (!row || !this.ctx) return;
+    const el = this.ctx.rowEls.get(row.id);
+    if (!el) return;
+    const list = el.querySelectorAll('.mp-txt');
+    const txt = list.length ? list[list.length - 1] : null;
+    if (txt) setCaretIn(txt, (txt.textContent || '').length);
+  }
+
   focusNode(node, offset) {
     if (!node || !this.ctx) return;
     const info = this.ctx.txtIndex.get(node.id);
@@ -2075,6 +2141,21 @@ class MathCanvas {
   onMouseDown(e) {
     const target = e.target;
     if (!target) return;
+    if (target === this.el) {
+      e.preventDefault();
+      this.focusEnd();
+      return;
+    }
+    // 点在方框的内边距/边框上时，应进入该槽位而不是外层行首
+    const slot = target.closest ? target.closest('.mp-sup, .mp-sub') : null;
+    if (slot) {
+      const inside = slot.querySelector('.mp-txt');
+      if (inside) {
+        e.preventDefault();
+        setCaretIn(inside, (inside.textContent || '').length);
+      }
+      return;
+    }
     if (target.classList && target.classList.contains('mp-txt')) return;
     const rowEl = target.closest ? target.closest('.mp-row') : null;
     if (!rowEl) return;
@@ -2212,7 +2293,7 @@ class MathEditorModal extends Modal {
 
     const bar = h('div', 'mpe-editor-bar');
     bar.appendChild(h('span', 'mpe-label', '编辑区'));
-    this.editorHint = h('span', 'mpe-hint', '点击方框输入 · 空格跳出下标 · Tab 切换空位 · ^ / _ 生成上下标');
+    this.editorHint = h('span', 'mpe-hint', '点击方框输入 · 方向键 / 空格退出上下标 · Tab 切换空位');
     bar.appendChild(this.editorHint);
     wrap.appendChild(bar);
 
@@ -2319,7 +2400,7 @@ class MathEditorModal extends Modal {
     this.cardEl.classList.toggle('is-source', !visual);
     if (this.editorHint) {
       this.editorHint.textContent = visual
-        ? '点击方框输入 · 空格跳出下标 · Tab 切换空位 · ^ / _ 生成上下标'
+        ? '点击方框输入 · 方向键 / 空格退出上下标 · Tab 切换空位'
         : '直接书写 LaTeX · Ctrl/⌘ + Enter 插入';
     }
     if (this.tidyBtn) this.tidyBtn.classList.toggle('is-hidden', visual);
