@@ -1,7 +1,7 @@
 {
   "id": "math-palette",
   "name": "Math Palette",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "minAppVersion": "1.5.0",
   "description": "可视化 LaTeX 公式编辑器：分式、根式、积分限、矩阵以可点击方框呈现，点击方框即可就地输入，无需手写源码。",
   "author": "BT",

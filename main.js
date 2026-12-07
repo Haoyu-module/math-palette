@@ -552,6 +552,14 @@ function parseLatex(src) {
       return newLocalTxt(MARK);
     }
 
+    // 开头就是 _ / ^（没有基座）：生成空基座的上下标，
+    // 否则会被当成普通字符，序列化成 \_ 或裸 ^，模板 _{@} 就是这条路径。
+    if (c === '_' || c === '^') {
+      i++;
+      const arg = parseArg();
+      return makeScript(null, c === '^' ? arg : null, c === '_' ? arg : null);
+    }
+
     i++;
     return newLocalTxt(c);
   }
@@ -1322,9 +1330,22 @@ function renderNodeEl(node, row, ctx) {
 
     case 'script': {
       const el = h('span', 'mp-script');
-      const base = h('span', 'mp-script-base');
-      if (node.base && node.base.t === 'row') base.appendChild(renderRowEl(node.base, ctx));
-      else if (node.base) base.appendChild(renderNodeEl(node.base, row, ctx));
+
+      // 空基座（如面板的 _{@} 模板）不占位，避免出现一个空白方块
+      if (node.base && node.base.t === 'row') {
+        if (rowHasContent(node.base)) {
+          const base = h('span', 'mp-script-base');
+          base.appendChild(renderRowEl(node.base, ctx));
+          el.appendChild(base);
+        }
+      } else if (node.base) {
+        const base = h('span', 'mp-script-base');
+        base.appendChild(renderNodeEl(node.base, row, ctx));
+        el.appendChild(base);
+      }
+
+      if (!node.sup && !node.sub) return el;
+
       const scripts = h('span', 'mp-scripts');
       const sup = h('span', 'mp-sup');
       const sub = h('span', 'mp-sub');
@@ -1334,7 +1355,6 @@ function renderNodeEl(node, row, ctx) {
       else sub.classList.add('is-empty');
       scripts.appendChild(sup);
       scripts.appendChild(sub);
-      el.appendChild(base);
       el.appendChild(scripts);
       return el;
     }
