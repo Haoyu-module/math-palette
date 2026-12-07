@@ -407,7 +407,7 @@
   pointer-events: none;
 }
 
-.mp-canvas > .mp-row > .mp-txt.is-empty::before {
+.mp-canvas > .mp-row > .mp-txt.is-root-hint.is-empty::before {
   content: attr(data-ph);
   width: auto;
   height: auto;

@@ -1282,8 +1282,15 @@ function renderTxtEl(node, row, ctx) {
   el.setAttribute('spellcheck', 'false');
   el.setAttribute('data-node', String(node.id));
   el.classList.toggle('is-empty', !node.text);
-  if (row === ctx.root) el.setAttribute('data-ph', '点下方符号，或直接输入');
-  else el.setAttribute('data-ph', '□');
+  if (row === ctx.root) {
+    // 长提示只在整块画布为空时出现；已有公式时行末空位保持低调
+    if (!rowHasContent(ctx.root)) {
+      el.setAttribute('data-ph', '点下方符号，或直接输入');
+      el.classList.add('is-root-hint');
+    }
+  } else {
+    el.setAttribute('data-ph', '□');
+  }
   el.textContent = node.text || '';
   ctx.txtIndex.set(node.id, { node: node, row: row, el: el });
   return el;
@@ -1771,6 +1778,25 @@ class MathCanvas {
     const idx = loc.row.items.indexOf(loc.node);
     const before = text.slice(0, loc.off);
     const after = text.slice(loc.off);
+
+    // 面板的空基座模板（^{@} / _{@} / _{}^{}）紧跟在既有上下标之后时，
+    // 直接并入该节点，保证上下标左右对齐，而不是排成一斜线
+    if (node && node.t === 'script' && !rowHasContent(node.base) && !before && idx > 0) {
+      const prev = loc.row.items[idx - 1];
+      if (prev && prev.t === 'script') {
+        const clash = (node.sup && prev.sup) || (node.sub && prev.sub);
+        if (!clash) {
+          if (node.sup) prev.sup = node.sup;
+          if (node.sub) prev.sub = node.sub;
+          normalizeRows(this.root);
+          this.render();
+          this.focusRow(markerRow || firstEmptyRow(prev));
+          this.emit();
+          return true;
+        }
+      }
+    }
+
     const repl = [];
     if (before) repl.push(newTxt(before));
     repl.push(node);
@@ -1992,6 +2018,21 @@ class MathCanvas {
 
     const scriptRow = newRow();
     if (feed) scriptRow.items.push(newTxt(feed));
+
+    // 借到的基座本身就是上下标：把槽位并入它，
+    // 否则会生成“上标在右、下标在左”的斜向布局
+    if (adopt && adopt.t === 'script') {
+      const slot = kind === 'sub' ? 'sub' : 'sup';
+      if (adopt[slot]) { this.focusRow(adopt[slot]); return; }
+      adopt[slot] = scriptRow;
+      normalizeRows(this.root);
+      this.render();
+      if (feed) this.focusRowAtEnd(scriptRow);
+      else this.focusRow(scriptRow);
+      this.emit();
+      return;
+    }
+
     const script = makeScript(
       adopt || newTxt(baseText),
       kind === 'sup' ? scriptRow : null,

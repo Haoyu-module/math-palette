@@ -95,7 +95,8 @@ See [CHANGELOG.md](CHANGELOG.md). Release notes are extracted from it on every t
 
 | Version | Highlights |
 | --- | --- |
-| **1.3.2** | Space is a plain space again; hint text corrected |
+| **1.3.3** | Merge scripts into one node so slots stack vertically |
+| 1.3.2 | Space is a plain space again; hint text corrected |
 | 1.3.1 | Fix palette script templates producing fake structures |
 | 1.3.0 | Boxed script slots, arrow-key navigation |
 | 1.2.0 | Script input fixes, live render preview |
