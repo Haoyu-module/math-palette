@@ -469,6 +469,16 @@ function parseLatex(src) {
     }
 
     if (sup || sub) {
+      // 连续上下标（面板模板 _{}^{} 就是这条路径）必须并入同一节点，
+      // 否则会嵌套出两个 .mp-scripts 容器，渲染成一左一右的斜线
+      if (atom.t === 'script' && !rowHasContent(atom.base)
+          && !(sup && atom.sup) && !(sub && atom.sub)) {
+        if (sup) atom.sup = sup;
+        if (sub) atom.sub = sub;
+        row.items.push(atom);
+        return;
+      }
+
       let base = atom;
       if (base.t === 'txt' && Array.from(base.text).length > 1) {
         const chars = Array.from(base.text);
@@ -1779,21 +1789,23 @@ class MathCanvas {
     const before = text.slice(0, loc.off);
     const after = text.slice(loc.off);
 
-    // 面板的空基座模板（^{@} / _{@} / _{}^{}）紧跟在既有上下标之后时，
-    // 直接并入该节点，保证上下标左右对齐，而不是排成一斜线
-    if (node && node.t === 'script' && !rowHasContent(node.base) && !before && idx > 0) {
-      const prev = loc.row.items[idx - 1];
-      if (prev && prev.t === 'script') {
-        const clash = (node.sup && prev.sup) || (node.sub && prev.sub);
-        if (!clash) {
-          if (node.sup) prev.sup = node.sup;
-          if (node.sub) prev.sub = node.sub;
-          normalizeRows(this.root);
-          this.render();
-          this.focusRow(markerRow || firstEmptyRow(prev));
-          this.emit();
-          return true;
-        }
+    // 面板的空基座模板（^{@} / _{@} / _{}^{}）不能另起一个节点，
+    // 否则会渲染成一左一右两个方框。优先级：所在槽的父节点 → 基座 → 前一个兄弟节点
+    if (node && node.t === 'script' && !rowHasContent(node.base)) {
+      const parent = this.scriptParentOf(loc.row);
+      if (parent && parent.node && this.adoptScriptSlots(parent.node, node, markerRow)) return true;
+
+      const bp = this.baseParentOf(loc.row);
+      if (bp && bp.node) {
+        const atEnd = !loc.node
+          || (loc.off === (loc.node.text || '').length
+              && loc.row.items.indexOf(loc.node) === loc.row.items.length - 1);
+        if (atEnd && this.adoptScriptSlots(bp.node, node, markerRow)) return true;
+      }
+
+      if (!before && idx > 0) {
+        const prev = loc.row.items[idx - 1];
+        if (prev && prev.t === 'script' && this.adoptScriptSlots(prev, node, markerRow)) return true;
       }
     }
 
@@ -1811,6 +1823,35 @@ class MathCanvas {
 
     const target = markerRow || firstEmptyRow(node);
     this.focusRow(target);
+    return true;
+  }
+
+  /**
+   * 把模板里的上下标槽位并入既有 script 节点：
+   * 缺的那一侧补上，已存在的则把光标放进去，绝不嵌套出第二层容器。
+   */
+  adoptScriptSlots(target, node, markerRow) {
+    const keys = [];
+    if (node.sup) keys.push('sup');
+    if (node.sub) keys.push('sub');
+    if (!keys.length) return false;
+
+    let focusRow = null;
+    let fromTemplate = false;
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (!target[k]) {
+        target[k] = node[k];
+        if (!focusRow) { focusRow = node[k]; fromTemplate = true; }
+      }
+    }
+    if (!focusRow) focusRow = target[keys[0]];
+    if (!focusRow) return false;
+
+    normalizeRows(this.root);
+    this.render();
+    this.focusRow(fromTemplate && markerRow ? markerRow : focusRow);
+    this.emit();
     return true;
   }
 
@@ -1975,12 +2016,17 @@ class MathCanvas {
     }
 
     if (inside) {
-      // 在下标里按 _ 应去上标槽；反之亦然。绝不能覆盖已有的另一侧。
-      const otherKey = kind === 'sub' ? 'sup' : 'sub';
-      const other = inside.node[otherKey];
-      if (other) { this.focusRow(other); return; }
+      // 已经停在某一侧槽位里：按同一个键（如下标里再按 _）转到另一侧，
+      // 按另一个键（下标里按 ^）则就在当前这层的目标槽，绝不嵌套。
+      const inSub = inside.node.sub === loc.row;
+      const inSup = inside.node.sup === loc.row;
+      let target = kind;
+      if ((inSub && kind === 'sub') || (inSup && kind === 'sup')) {
+        target = kind === 'sub' ? 'sup' : 'sub';
+      }
+      if (inside.node[target]) { this.focusRow(inside.node[target]); return; }
       const made = newRow();
-      inside.node[otherKey] = made;
+      inside.node[target] = made;
       normalizeRows(this.root);
       this.render();
       this.focusRow(made);
