@@ -29,7 +29,7 @@ No LaTeX source needed. A source mode is still one click away when you want it.
 | **Six palettes** | Common, Greek, Operators, Structures, Matrices, Arrows — plus Favorites and Recent |
 | **Slot navigation** | `Tab` / `Shift+Tab` move between empty boxes in reading order |
 | **Live preview** | A permanent preview under the canvas renders the exact MathJax output and flags syntax errors |
-| **Script slots** | Sub/superscripts render as small boxes; `→` leaves, `←` returns to the base, `↑`/`↓` switch sides, Space and `Esc` also work |
+| **Script slots** | Sub/superscripts render as small boxes; `→` leaves, `←` returns to the base, `↑`/`↓` switch sides, `Esc` also works |
 | **Keyboard shapes** | `^` and `_` create scripts; `Backspace` in an empty box removes the structure |
 | **Edit in place** | Cursor inside `$…$`? A floating `∑` button loads that formula into the visual editor |
 | **Matrix builder** | 1×1 – 5×5 size picker, four delimiter styles, common presets |
@@ -71,7 +71,7 @@ Add this repository's URL as a beta plugin via [BRAT](https://github.com/TfTHack
 | Open the equation editor | `Ctrl/⌘ + Shift + M` |
 | Insert the formula | `Ctrl/⌘ + Enter` |
 | Next / previous empty box | `Tab` / `Shift + Tab` |
-| Leave a script | `→`, `↑`/`↓`, `Space` (not inserted), `Esc` |
+| Leave a script | `→`, `↑`/`↓`, `Esc` |
 | Superscript / subscript | type `^` / `_` |
 | Remove the focused structure | `Backspace` in an empty box |
 | Cancel | `Esc` |
@@ -95,7 +95,8 @@ See [CHANGELOG.md](CHANGELOG.md). Release notes are extracted from it on every t
 
 | Version | Highlights |
 | --- | --- |
-| **1.3.1** | Fix palette script templates producing fake structures |
+| **1.3.2** | Space is a plain space again; hint text corrected |
+| 1.3.1 | Fix palette script templates producing fake structures |
 | 1.3.0 | Boxed script slots, arrow-key navigation |
 | 1.2.0 | Script input fixes, live render preview |
 | 1.1.0 | Visual structure editor, top/bottom layout |

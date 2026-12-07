@@ -1811,9 +1811,9 @@ class MathCanvas {
       return;
     }
 
-    // 在上标/下标里输入「空格 / = / 右括号」时自动跳出，
-    // 空格在数学里没有语义，用它可以最快离开嵌套结构。
-    if (e.key === ' ' || e.key === '=' || e.key === ')' || e.key === ']' || e.key === '}') {
+    // 在上标/下标里输入「= / 右括号」时自动跳出；空格保持普通空格，
+    // 中文输入法下空格常用于上屏，不应被当成结构操作。
+    if (e.key === '=' || e.key === ')' || e.key === ']' || e.key === '}') {
       if (this.autoExitScript(e.key)) {
         e.preventDefault();
         return;
@@ -2049,7 +2049,7 @@ class MathCanvas {
     if (ch === ']' && this.rowBalance(loc.row, '[', ']') > 0) return false;
     if (ch === '}' && this.rowBalance(loc.row, '{', '}') > 0) return false;
 
-    const target = this.exitParentRow(loc.row, ch === ' ' ? '' : ch);
+    const target = this.exitParentRow(loc.row, ch);
     if (!target) return false;
 
     normalizeRows(this.root);
@@ -2313,7 +2313,7 @@ class MathEditorModal extends Modal {
 
     const bar = h('div', 'mpe-editor-bar');
     bar.appendChild(h('span', 'mpe-label', '编辑区'));
-    this.editorHint = h('span', 'mpe-hint', '点击方框输入 · 方向键 / 空格退出上下标 · Tab 切换空位');
+    this.editorHint = h('span', 'mpe-hint', '点击方框输入 · 方向键 / Esc 退出上下标 · Tab 切换空位');
     bar.appendChild(this.editorHint);
     wrap.appendChild(bar);
 
@@ -2420,7 +2420,7 @@ class MathEditorModal extends Modal {
     this.cardEl.classList.toggle('is-source', !visual);
     if (this.editorHint) {
       this.editorHint.textContent = visual
-        ? '点击方框输入 · 方向键 / 空格退出上下标 · Tab 切换空位'
+        ? '点击方框输入 · 方向键 / Esc 退出上下标 · Tab 切换空位'
         : '直接书写 LaTeX · Ctrl/⌘ + Enter 插入';
     }
     if (this.tidyBtn) this.tidyBtn.classList.toggle('is-hidden', visual);
